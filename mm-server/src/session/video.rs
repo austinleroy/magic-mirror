@@ -162,12 +162,14 @@ impl EncodePipeline {
         if let Some(ref ctx) = self.vk.graphics_queue.tracy_context {
             if let Some(span) = frame.staging_span.take() {
                 let timestamps = frame.staging_ts_pool.fetch_results(device)?;
-                span.upload_timestamp(timestamps[0], timestamps[1]);
+                span.upload_timestamp_start(timestamps[0]);
+                span.upload_timestamp_end(timestamps[1]);
             }
 
             if let Some(span) = frame.render_span.take() {
                 let timestamps = frame.render_ts_pool.fetch_results(device)?;
-                span.upload_timestamp(timestamps[0], timestamps[1]);
+                span.upload_timestamp_start(timestamps[0]);
+                span.upload_timestamp_end(timestamps[1]);
             }
 
             // We conditionally create the staging span, below. Rendering always happens.

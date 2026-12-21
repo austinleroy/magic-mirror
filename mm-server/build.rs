@@ -7,8 +7,6 @@ use std::{ffi::CString, path::PathBuf};
 use xkbcommon::xkb;
 
 fn main() {
-    system_deps::Config::new().probe().unwrap();
-
     let out_dir = std::env::var("OUT_DIR")
         .map(std::path::PathBuf::from)
         .expect("OUT_DIR not set");

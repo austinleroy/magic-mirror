@@ -22,12 +22,9 @@ futures = { version = "0.3", features = ["executor"] }
 log = "0.4"
 mio = { version = "1", features = ["net", "os-ext", "os-poll"] }
 prost-types = "0.13"
-quiche = { version = "0.23", features = ["qlog"] }
+quiche = "0.23"
 raptorq = "2.0"
 ring = "0.17"
 thiserror = "1"
 tracing = { version = "0.1", features = ["log"] }
 uniffi = { version = "0.28", features = ["cli"] }
-
-[build-dependencies]
-uniffi = { version = "0.27", features = ["build"] }

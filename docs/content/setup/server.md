@@ -106,7 +106,6 @@ The following are required to build the server and its dependencies:
 
 ```
 rust (MSRV 1.77.2)
-nasm
 cmake
 protoc
 libxkbcommon
@@ -115,7 +114,7 @@ libxkbcommon
 Besides Rust itself, the following command will install everything on ubuntu:
 
 ```
-apt install nasm cmake protobuf-compiler libxkbcommon-dev
+apt install cmake protobuf-compiler libxkbcommon-dev
 ```
 
 Then you should be good to go:

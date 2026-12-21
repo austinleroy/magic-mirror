@@ -944,7 +944,8 @@ fn writer_thread(
             if let Some(span) = frame.tracy_context.encode_span.take() {
                 if let Some(pool) = &mut frame.tracy_context.encode_ts_pool {
                     let timestamps = pool.fetch_results(device)?;
-                    span.upload_timestamp(timestamps[0], timestamps[1])
+                    span.upload_timestamp_start(timestamps[0]);
+                    span.upload_timestamp_end(timestamps[1]);
                 }
             }
         }

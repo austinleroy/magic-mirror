@@ -26,7 +26,6 @@ The following are required to build the client and its dependencies:
 
 ```
 rust (MSRV 1.77.2)
-nasm
 cmake
 protoc
 libxkbcommon (linux only)
@@ -39,12 +38,12 @@ Besides Rust itself, the following command will install everything on ubuntu:
 
 ```
 apt install \
-    nasm cmake protobuf-compiler libxkbcommon-dev libwayland-dev libasound2-dev \
+    cmake protobuf-compiler libxkbcommon-dev libwayland-dev libasound2-dev \
     ffmpeg libavutil-dev libavformat-dev libavdevice-dev libavfilter-dev
 ```
 
 Or using homebrew on macOS:
 
 ```
-brew install nasm cmake ffmpeg@6 protobuf
+brew install cmake ffmpeg@6 protobuf
 ```

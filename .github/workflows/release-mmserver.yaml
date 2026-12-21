@@ -18,7 +18,7 @@ jobs:
       - name: install deps
         run: |
           sudo apt update
-          sudo apt install nasm cmake protobuf-compiler libxkbcommon-dev
+          sudo apt install cmake protobuf-compiler libxkbcommon-dev
 
       - uses: actions/checkout@v4
         with:

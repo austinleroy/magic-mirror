@@ -1,15 +1,8 @@
 # Build footprint backlog
 
-Remaining opportunities to reduce build time, build dependencies, and install footprint. Each item lists what to change, why, and what to watch out for. The quick wins (removing unused dependencies, precompiling shaders, dropping `nasm`) are already done.
+Remaining opportunities to reduce build time, build dependencies, and install footprint. Each item lists what to change, why, and what to watch out for. The quick wins (removing unused dependencies, precompiling shaders, dropping `nasm`, embedding the overlay font) are already done.
 
 ## Medium effort
-
-### Replace `font-kit` in the client with an embedded font
-
-- **Where:** `mm-client/src/font.rs`, `import_imgui_font` in `mm-client/src/render.rs`, and `mm-client/Cargo.toml`.
-- **Why:** `font-kit` is only used to find one system font for the imgui overlay. It brings in FreeType and Fontconfig (`yeslogic-fontconfig-sys`, `freetype`) on Linux and Core Text on macOS, so Linux builds need `libfontconfig-dev` and `libfreetype-dev`.
-- **How:** Embed a small open-licensed monospace or sans font (for example, an OFL font) with `include_bytes!` and pass it to imgui with `FontSource::TtfData`. Then remove `font-kit`, and remove `libfontconfig-dev`/`libfreetype-dev` from CI and the docs.
-- **Watch out for:** The binary grows by the font size (about 100–300 KB). Add the font's license under `LICENSES/`.
 
 ### Make the repository a Cargo workspace
 

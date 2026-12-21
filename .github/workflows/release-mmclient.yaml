@@ -18,8 +18,7 @@ jobs:
           sudo apt update
           sudo apt install \
             cmake protobuf-compiler libxkbcommon-dev libwayland-dev libasound2-dev \
-            ffmpeg libavutil-dev libavformat-dev libavdevice-dev libavfilter-dev \
-            libfontconfig-dev libfreetype-dev libudev-dev
+            ffmpeg libavutil-dev libavformat-dev libavdevice-dev libavfilter-dev libudev-dev
 
       - uses: actions/checkout@v4
       - uses: swatinem/rust-cache@v2
@@ -37,6 +36,7 @@ jobs:
             README.md CHANGELOG.md \
             "${RUNNER_TEMP}/${GITHUB_REF_NAME}"
           cp LICENSES/MIT.txt "${RUNNER_TEMP}/${GITHUB_REF_NAME}/LICENSE.txt"
+          cp LICENSES/OFL-1.1.txt "${RUNNER_TEMP}/${GITHUB_REF_NAME}/LICENSE-font.txt"
           tar -C "${RUNNER_TEMP}" --numeric-owner -cvzf "${GITHUB_REF_NAME}-linux-amd64.tar.gz" "$GITHUB_REF_NAME"
       - name: upload tarball
         uses: actions/upload-artifact@v4
@@ -73,6 +73,7 @@ jobs:
             README.md CHANGELOG.md \
             "${RUNNER_TEMP}/${GITHUB_REF_NAME}"
           cp LICENSES/MIT.txt "${RUNNER_TEMP}/${GITHUB_REF_NAME}/LICENSE.txt"
+          cp LICENSES/OFL-1.1.txt "${RUNNER_TEMP}/${GITHUB_REF_NAME}/LICENSE-font.txt"
           gtar -C "${RUNNER_TEMP}" --numeric-owner -cvzf "${GITHUB_REF_NAME}-darwin-arm64.tar.gz" "$GITHUB_REF_NAME"
       - name: upload tarball
         uses: actions/upload-artifact@v4
@@ -109,6 +110,7 @@ jobs:
             README.md CHANGELOG.md \
             "${RUNNER_TEMP}/${GITHUB_REF_NAME}"
           cp LICENSES/MIT.txt "${RUNNER_TEMP}/${GITHUB_REF_NAME}/LICENSE.txt"
+          cp LICENSES/OFL-1.1.txt "${RUNNER_TEMP}/${GITHUB_REF_NAME}/LICENSE-font.txt"
           gtar -C "${RUNNER_TEMP}" --numeric-owner -cvzf "${GITHUB_REF_NAME}-darwin-amd64.tar.gz" "$GITHUB_REF_NAME"
       - name: upload tarball
         uses: actions/upload-artifact@v4

@@ -2,31 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
-use font_kit::{
-    family_name::FamilyName,
-    font::Font,
-    properties::{Properties, Weight},
-    source::SystemSource,
-};
-use tracing::debug;
-
-pub fn load_ui_font() -> anyhow::Result<Font> {
-    let font = SystemSource::new()
-        .select_best_match(
-            &[FamilyName::Monospace, FamilyName::SansSerif],
-            Properties::new().weight(Weight::THIN),
-        )?
-        .load()?;
-
-    debug!("font: {:?}", font);
-
-    Ok(font)
-}
-
-// #[cfg(target_os = "macos")]
-// pub fn load_ui_font() -> anyhow::Result<Font> {
-//     let ctf = core_text::font::new_ui_font_for_language();
-
-//     let font = unsafe { Font::from_native_font(ctf) };
-//     Ok(font)
-// }
+/// The font used for the overlay: JetBrains Mono Thin, subset to Latin-1 (the
+/// only glyphs imgui rasterizes by default). It's licensed under the SIL Open
+/// Font License; see LICENSES/OFL-1.1.txt.
+pub const UI_FONT: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/fonts/JetBrainsMono-Thin.ttf"
+));

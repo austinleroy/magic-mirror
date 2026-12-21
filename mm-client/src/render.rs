@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use ash::vk;
 use cstr::cstr;
 use imgui_rs_vulkan_renderer as imgui_vulkan;
@@ -57,7 +57,6 @@ pub struct Renderer {
 
     imgui: imgui::Context,
     imgui_platform: imgui_winit_support::WinitPlatform,
-    imgui_font: font_kit::font::Font,
     imgui_fontid_big: imgui::FontId,
     imgui_time: time::Instant,
 
@@ -133,8 +132,7 @@ impl Renderer {
             imgui_winit_support::HiDpiMode::Default,
         );
 
-        let imgui_font = font::load_ui_font()?;
-        let imgui_fontid_big = import_imgui_font(&mut imgui, &imgui_font, FONT_SIZE, scale_factor)?;
+        let imgui_fontid_big = import_imgui_font(&mut imgui, FONT_SIZE, scale_factor);
 
         let mut renderer = Self {
             width: window_size.width,
@@ -144,7 +142,6 @@ impl Renderer {
             window,
             imgui,
             imgui_platform,
-            imgui_font,
             imgui_fontid_big,
             imgui_time: time::Instant::now(),
             swapchain: None,
@@ -620,8 +617,7 @@ impl Renderer {
         }
 
         // Resize fonts.
-        self.imgui_fontid_big =
-            import_imgui_font(&mut self.imgui, &self.imgui_font, FONT_SIZE, scale_factor)?;
+        self.imgui_fontid_big = import_imgui_font(&mut self.imgui, FONT_SIZE, scale_factor);
 
         self.scale_factor = scale_factor;
         Ok(())
@@ -1008,32 +1004,20 @@ impl Drop for Renderer {
     }
 }
 
-fn import_imgui_font(
-    imgui: &mut imgui::Context,
-    font: &font_kit::font::Font,
-    size: f32,
-    scale_factor: f64,
-) -> anyhow::Result<imgui::FontId> {
+fn import_imgui_font(imgui: &mut imgui::Context, size: f32, scale_factor: f64) -> imgui::FontId {
     let font_size = size * scale_factor as f32;
     imgui.io_mut().font_global_scale = (1.0 / scale_factor) as f32;
 
-    let data = match font.copy_font_data() {
-        Some(data) => data,
-        None => return Err(anyhow!("failed to load font data for {:?}", font)),
-    };
-
-    let id = imgui.fonts().add_font(&[imgui::FontSource::TtfData {
+    imgui.fonts().add_font(&[imgui::FontSource::TtfData {
         size_pixels: font_size,
-        data: &data,
+        data: font::UI_FONT,
         config: Some(imgui::FontConfig {
             pixel_snap_h: true,
             oversample_h: 4,
             oversample_v: 4,
             ..imgui::FontConfig::default()
         }),
-    }]);
-
-    Ok(id)
+    }])
 }
 
 fn calculate_aspect(width: u32, height: u32, tex_width: u32, tex_height: u32) -> (f64, f64) {

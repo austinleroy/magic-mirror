@@ -5,20 +5,33 @@
 mod hostport;
 
 const DEFAULT_PORT: u16 = 9599;
-const MAX_QUIC_PACKET_SIZE: usize = 1350;
+const MAX_QUIC_PACKET_SIZE: u16 = 1350;
+/// Large enough for any UDP datagram we might receive.
+const RECV_BUFFER_SIZE: usize = 65536;
 
 const SOCKET: mio::Token = mio::Token(0);
 const WAKER: mio::Token = mio::Token(1);
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, VecDeque},
     net::SocketAddr,
     sync::{atomic::Ordering, Arc},
     time,
 };
 
+use bytes::{Buf, Bytes, BytesMut};
 use futures::channel::oneshot;
 use mm_protocol as protocol;
+use quinn_proto::{
+    ConnectionError, ConnectionHandle, DatagramEvent, Dir, Event, ReadError, ReadableError,
+    StreamEvent, StreamId, VarInt, WriteError,
+};
+use rustls::{
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::CryptoProvider,
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    DigitallySignedStruct, SignatureScheme,
+};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::stats::StatsCollector;
@@ -29,16 +42,16 @@ pub enum ConnError {
     InvalidAddress(String),
     #[error("unexpected OS error: {0}")]
     Unknown(#[from] Arc<std::io::Error>),
-    #[error("QUIC error")]
-    QuicError(#[from] quiche::Error),
+    #[error("QUIC error: {0}")]
+    QuicError(String),
+    #[error("TLS error: {0}")]
+    TlsError(String),
     #[error("connection timeout")]
     Timeout,
     #[error("connection closed due to inactivity")]
     Idle,
-    #[error("closed by peer (is_app={}, code={})", .0.is_app, .0.error_code)]
-    PeerError(quiche::ConnectionError),
-    #[error("recv or send queue is full")]
-    QueueFull,
+    #[error("closed by peer: {0}")]
+    PeerError(String),
     #[error("protocol error")]
     ProtocolError(#[from] protocol::ProtocolError),
 }
@@ -48,6 +61,24 @@ pub enum ConnError {
 impl From<std::io::Error> for ConnError {
     fn from(e: std::io::Error) -> Self {
         Self::Unknown(Arc::new(e))
+    }
+}
+
+impl From<rustls::Error> for ConnError {
+    fn from(e: rustls::Error) -> Self {
+        Self::TlsError(e.to_string())
+    }
+}
+
+impl From<ConnectionError> for ConnError {
+    fn from(e: ConnectionError) -> Self {
+        match e {
+            ConnectionError::TimedOut => Self::Idle,
+            ConnectionError::ConnectionClosed(_) | ConnectionError::ApplicationClosed(_) => {
+                Self::PeerError(e.to_string())
+            }
+            _ => Self::QuicError(e.to_string()),
+        }
     }
 }
 
@@ -64,15 +95,32 @@ pub(crate) struct OutgoingMessage {
     pub(crate) fin: bool,
 }
 
+/// Data that couldn't be written to a stream because of flow control.
+struct PendingWrite {
+    buf: BytesMut,
+    fin: bool,
+}
+
 pub(crate) struct Conn {
-    scratch: bytes::BytesMut,
+    scratch: BytesMut,
+    recv_buf: Vec<u8>,
+    send_buf: Vec<u8>,
     socket: mio::net::UdpSocket,
-    local_addr: SocketAddr,
     poll: mio::Poll,
     waker: Arc<mio::Waker>,
-    conn: quiche::Connection,
-    partial_reads: HashMap<u64, bytes::BytesMut>,
-    open_streams: HashSet<u64>,
+
+    endpoint: quinn_proto::Endpoint,
+    handle: ConnectionHandle,
+    conn: quinn_proto::Connection,
+
+    partial_reads: HashMap<u64, BytesMut>,
+    pending_writes: HashMap<u64, PendingWrite>,
+    /// The next client-initiated bidirectional stream ID that we haven't
+    /// opened yet.
+    next_open_sid: u64,
+    /// Messages for streams we can't open yet, because of the peer's stream
+    /// limit.
+    blocked_messages: VecDeque<OutgoingMessage>,
 
     shutdown: oneshot::Receiver<()>,
     shutting_down: bool,
@@ -103,37 +151,48 @@ impl Conn {
 
         let mut socket = mio::net::UdpSocket::bind(bind_addr.parse().unwrap())?;
 
-        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION)?;
+        // The ring provider is deprecated because it lacks post-quantum key
+        // exchange, but the alternative (aws-lc-rs) is a large C build.
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])?;
 
-        if !ip_rfc::global(&server_addr.ip()) {
+        let mut tls_config = if !ip_rfc::global(&server_addr.ip()) {
             warn!("skipping TLS verification for private server address");
-            config.verify_peer(false);
-        }
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(SkipServerVerification(provider)))
+                .with_no_client_auth()
+        } else {
+            use rustls_platform_verifier::BuilderVerifierExt;
+            builder.with_platform_verifier()?.with_no_client_auth()
+        };
 
-        config.set_application_protos(&[protocol::ALPN_PROTOCOL_VERSION])?;
+        tls_config.alpn_protocols = vec![protocol::ALPN_PROTOCOL_VERSION.to_vec()];
 
-        config.set_max_idle_timeout(60_000);
-        config.set_max_recv_udp_payload_size(MAX_QUIC_PACKET_SIZE);
-        config.set_max_send_udp_payload_size(MAX_QUIC_PACKET_SIZE);
-        config.set_initial_max_data(65536);
-        config.set_initial_max_stream_data_bidi_local(65536);
-        config.set_initial_max_stream_data_bidi_remote(6536);
-        config.set_initial_max_streams_bidi(100);
-        config.set_initial_max_stream_data_uni(65536);
-        config.set_initial_max_streams_uni(100);
-        config.enable_dgram(true, 65536, 0);
+        let crypto = quinn_proto::crypto::rustls::QuicClientConfig::try_from(tls_config)
+            .map_err(|e| ConnError::TlsError(e.to_string()))?;
+        let mut config = quinn_proto::ClientConfig::new(Arc::new(crypto));
 
-        let initial_scid = gen_scid();
-        let local_addr = socket.local_addr().unwrap();
-        let conn = quiche::connect(
-            Some(&hostname),
-            &initial_scid,
-            local_addr,
-            server_addr,
-            &mut config,
-        )?;
+        let mut transport = quinn_proto::TransportConfig::default();
+        transport
+            .max_idle_timeout(Some(VarInt::from_u32(60_000).into()))
+            .initial_mtu(MAX_QUIC_PACKET_SIZE)
+            .mtu_discovery_config(None)
+            .datagram_receive_buffer_size(Some(8 * 1024 * 1024));
+        config.transport_config(Arc::new(transport));
 
-        let scratch = bytes::BytesMut::with_capacity(65536);
+        let mut endpoint = quinn_proto::Endpoint::new(
+            Arc::new(quinn_proto::EndpointConfig::default()),
+            None,
+            false,
+            None,
+        );
+
+        let (handle, conn) = endpoint
+            .connect(time::Instant::now(), config, server_addr, &hostname)
+            .map_err(|e| ConnError::QuicError(e.to_string()))?;
 
         let poll = mio::Poll::new().unwrap();
         let waker = Arc::new(mio::Waker::new(poll.registry(), WAKER)?);
@@ -142,14 +201,21 @@ impl Conn {
             .register(&mut socket, SOCKET, mio::Interest::READABLE)?;
 
         Ok(Self {
-            scratch,
+            scratch: BytesMut::with_capacity(protocol::MAX_MESSAGE_SIZE),
+            recv_buf: vec![0; RECV_BUFFER_SIZE],
+            send_buf: Vec::with_capacity(MAX_QUIC_PACKET_SIZE as usize),
             socket,
-            local_addr,
             poll,
             waker,
+
+            endpoint,
+            handle,
             conn,
+
             partial_reads: HashMap::new(),
-            open_streams: HashSet::new(),
+            pending_writes: HashMap::new(),
+            next_open_sid: 0,
+            blocked_messages: VecDeque::new(),
 
             shutdown,
             shutting_down: false,
@@ -171,158 +237,110 @@ impl Conn {
     pub fn run(&mut self, connect_timeout: time::Duration) -> Result<(), ConnError> {
         let mut events = mio::Events::with_capacity(1024);
         let start = time::Instant::now();
+        let mut first_iteration = true;
 
         loop {
             const ONE_SECOND: time::Duration = time::Duration::from_secs(1);
-            let timeout = self
-                .conn
-                .timeout()
-                .map_or(ONE_SECOND, |d| d.min(ONE_SECOND));
+            let timeout = if std::mem::take(&mut first_iteration) {
+                // Send the first handshake packet right away.
+                time::Duration::ZERO
+            } else {
+                self.conn.poll_timeout().map_or(ONE_SECOND, |t| {
+                    t.saturating_duration_since(time::Instant::now())
+                        .min(ONE_SECOND)
+                })
+            };
 
-            self.poll.poll(&mut events, Some(timeout))?;
+            match self.poll.poll(&mut events, Some(timeout)) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
 
             let now = time::Instant::now();
-            if self.conn.timeout_instant().is_some_and(|t| now >= t) {
-                self.conn.on_timeout();
+            if self.conn.poll_timeout().is_some_and(|t| now >= t) {
+                self.conn.handle_timeout(now);
             }
 
-            if self.conn.is_closed() || self.conn.is_draining() {
-                if self.conn.is_timed_out() {
-                    return Err(ConnError::Idle);
-                } else if self.conn.is_dgram_recv_queue_full() {
-                    return Err(ConnError::QueueFull);
-                } else if let Some(err) = self.conn.peer_error() {
-                    return Err(ConnError::PeerError(err.clone()));
-                } else if !self.shutting_down {
-                    panic!("connection closed unexpectedly");
-                } else {
-                    return Ok(());
-                }
-            }
-
-            if self.ready.is_some() {
-                if self.conn.is_established() || self.conn.is_in_early_data() {
-                    trace!("connection ready");
-                    let _ = self.ready.take().unwrap().send(Ok(()));
-                } else if start.elapsed() > connect_timeout {
-                    let _ = self.ready.take().unwrap().send(Err(ConnError::Timeout));
-                }
+            if self.ready.is_some() && start.elapsed() > connect_timeout {
+                let _ = self.ready.take().unwrap().send(Err(ConnError::Timeout));
+                return Err(ConnError::Timeout);
             }
 
             if let Ok(Some(())) = self.shutdown.try_recv() {
-                self.start_shutdown()?;
+                self.start_shutdown();
             }
 
             if (now - self.stats_timer) > time::Duration::from_millis(200) {
                 self.stats_timer = now;
-                let stats = self.conn.path_stats().next().unwrap();
                 self.stats_collector
                     .rtt_us
-                    .store(stats.rtt.as_micros() as u64, Ordering::SeqCst);
+                    .store(self.conn.rtt().as_micros() as u64, Ordering::SeqCst);
             }
 
             // Read incoming UDP packets and handle them.
             loop {
                 // TODO: use recv_mmsg for a small efficiency boost.
-                self.scratch.resize(MAX_QUIC_PACKET_SIZE, 0);
-                let (len, from) = match self.socket.recv_from(&mut self.scratch) {
+                let (len, from) = match self.socket.recv_from(&mut self.recv_buf) {
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         break;
                     }
                     v => v?,
                 };
 
-                self.conn.recv(
-                    &mut self.scratch[..len],
-                    quiche::RecvInfo {
-                        from,
-                        to: self.local_addr,
-                    },
-                )?;
+                let data = BytesMut::from(&self.recv_buf[..len]);
+                self.send_buf.clear();
+                match self
+                    .endpoint
+                    .handle(now, from, None, None, data, &mut self.send_buf)
+                {
+                    Some(DatagramEvent::ConnectionEvent(handle, event))
+                        if handle == self.handle =>
+                    {
+                        self.conn.handle_event(event);
+                    }
+                    Some(DatagramEvent::Response(transmit)) => {
+                        let _ = self
+                            .socket
+                            .send_to(&self.send_buf[..transmit.size], transmit.destination);
+                    }
+                    _ => (),
+                }
             }
 
-            if (self.conn.is_established() || self.conn.is_in_early_data()) && !self.shutting_down {
-                // Demux incoming messages and datagrams.
-                for sid in self.conn.readable() {
-                    self.open_streams.insert(sid);
-                    self.pump_stream(sid)?;
-                }
+            if let Some(res) = self.process_events()? {
+                return res;
+            }
 
-                loop {
-                    self.scratch.resize(protocol::MAX_MESSAGE_SIZE, 0);
-                    match self.conn.dgram_recv(&mut self.scratch) {
-                        Ok(len) => {
-                            let (msg, msg_len) = match protocol::decode_message(&self.scratch) {
-                                Ok(v) => v,
-                                Err(protocol::ProtocolError::InvalidMessageType(t, _)) => {
-                                    warn!(msg_type = t, "ignoring unknown message type");
-                                    continue;
-                                }
-                                Err(e) => return Err(e.into()),
-                            };
+            if !self.conn.is_handshaking() && !self.shutting_down {
+                self.flush_pending_writes();
 
-                            debug_assert_eq!(msg_len, len);
-                            trace!(%msg, len, "received datagram");
-
-                            match self.incoming.send(ConnEvent::Datagram(msg)) {
-                                Ok(()) => {}
-                                Err(_) => {
-                                    self.start_shutdown()?;
-                                    break;
-                                }
-                            }
-                        }
-                        Err(quiche::Error::Done) => break,
-                        Err(e) => {
-                            error!("QUIC recv error: {:#}", e);
-                            break;
-                        }
+                // Retry messages for streams we couldn't open before.
+                while let Some(msg) = self.blocked_messages.pop_front() {
+                    if let Some(msg) = self.send_message(msg)? {
+                        self.blocked_messages.push_front(msg);
+                        break;
                     }
                 }
 
                 // Enqueue outgoing messages.
                 loop {
                     match self.outgoing.try_recv() {
-                        Ok(OutgoingMessage { sid, msg, fin }) => {
-                            if matches!(
-                                self.conn.stream_capacity(sid),
-                                Err(quiche::Error::InvalidState)
-                                    | Err(quiche::Error::StreamStopped(_))
-                            ) {
-                                debug!(sid, %msg, "dropping outgoing message for finished stream");
-                                continue;
+                        Ok(msg) => {
+                            if msg.sid >= self.next_open_sid && !self.blocked_messages.is_empty()
+                            {
+                                // Preserve the order in which streams are
+                                // opened.
+                                self.blocked_messages.push_back(msg);
+                            } else if let Some(msg) = self.send_message(msg)? {
+                                self.blocked_messages.push_back(msg);
                             }
-
-                            self.open_streams.insert(sid);
-                            self.send_message(sid, msg, fin)?;
                         }
                         Err(flume::TryRecvError::Empty) => {
                             break;
                         }
                         Err(flume::TryRecvError::Disconnected) => {
-                            self.start_shutdown()?;
-                            break;
-                        }
-                    }
-                }
-
-                // Garbage collect closed streams.
-                let mut closed = Vec::new();
-                self.open_streams.retain(|sid| {
-                    if self.conn.stream_finished(*sid) {
-                        trace!(sid, "stream finished");
-                        closed.push(*sid);
-                        false
-                    } else {
-                        true
-                    }
-                });
-
-                for sid in closed {
-                    match self.incoming.send(ConnEvent::StreamClosed(sid)) {
-                        Ok(()) => {}
-                        Err(_) => {
-                            self.start_shutdown()?;
+                            self.start_shutdown();
                             break;
                         }
                     }
@@ -331,52 +349,135 @@ impl Conn {
 
             // Write out UDP packets.
             loop {
-                self.scratch.resize(MAX_QUIC_PACKET_SIZE, 0);
-                let (len, send_info) = match self.conn.send(&mut self.scratch) {
-                    Ok(v) => v,
-                    Err(quiche::Error::Done) => break,
-                    Err(e) => {
-                        error!("QUIC send error: {:#}", e);
-                        break;
-                    }
+                self.send_buf.clear();
+                let Some(transmit) = self.conn.poll_transmit(now, 1, &mut self.send_buf) else {
+                    break;
                 };
 
                 // TODO implement pacing with SO_TXTIME. (We can do
                 // sendmmsg at the same time).
-                self.socket.send_to(&self.scratch[..len], send_info.to)?;
+                match self
+                    .socket
+                    .send_to(&self.send_buf[..transmit.size], transmit.destination)
+                {
+                    Ok(_) => (),
+                    // Treat this as packet loss.
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+
+            if let Some(res) = self.process_events()? {
+                return res;
+            }
+
+            if self.shutting_down && self.conn.is_closed() {
+                // The CONNECTION_CLOSE frame has been sent.
+                return Ok(());
             }
         }
     }
 
-    fn pump_stream(&mut self, sid: u64) -> Result<bool, ConnError> {
-        use bytes::Buf;
-
-        self.scratch.truncate(0);
-        if let Some(partial) = self.partial_reads.remove(&sid) {
-            self.scratch.unsplit(partial);
-        }
-
-        let mut off = self.scratch.len();
-        let mut stream_fin = false;
-        loop {
-            self.scratch.resize(off + protocol::MAX_MESSAGE_SIZE, 0);
-            match self.conn.stream_recv(sid, &mut self.scratch[off..]) {
-                Ok((len, fin)) => {
-                    off += len;
-
-                    if fin {
-                        stream_fin = true;
-                        break;
-                    }
-                }
-                Err(quiche::Error::Done) => break,
-                Err(e) => return Err(e.into()),
+    /// Handles events from the connection. Returns Some if the connection
+    /// was lost.
+    #[allow(clippy::type_complexity)]
+    fn process_events(&mut self) -> Result<Option<Result<(), ConnError>>, ConnError> {
+        while let Some(event) = self.conn.poll_endpoint_events() {
+            if let Some(event) = self.endpoint.handle_event(self.handle, event) {
+                self.conn.handle_event(event);
             }
         }
 
+        while let Some(event) = self.conn.poll() {
+            match event {
+                Event::Connected => {
+                    trace!("connection ready");
+                    if let Some(ready) = self.ready.take() {
+                        let _ = ready.send(Ok(()));
+                    }
+                }
+                Event::ConnectionLost { reason } => {
+                    if self.shutting_down && matches!(reason, ConnectionError::LocallyClosed) {
+                        return Ok(Some(Ok(())));
+                    }
+
+                    debug!("connection lost: {reason}");
+                    let err = ConnError::from(reason);
+                    if let Some(ready) = self.ready.take() {
+                        let _ = ready.send(Err(err.clone()));
+                    }
+
+                    return Ok(Some(Err(err)));
+                }
+                Event::Stream(StreamEvent::Readable { id }) => {
+                    self.pump_stream(id.into())?;
+                }
+                Event::Stream(StreamEvent::Opened { dir }) => {
+                    while let Some(id) = self.conn.streams().accept(dir) {
+                        self.pump_stream(id.into())?;
+                    }
+                }
+                Event::Stream(StreamEvent::Stopped { id, .. }) => {
+                    self.pending_writes.remove(&u64::from(id));
+                }
+                Event::DatagramReceived => {
+                    while let Some(dgram) = self.conn.datagrams().recv() {
+                        self.recv_dgram(dgram)?;
+                    }
+                }
+                _ => (),
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn recv_dgram(&mut self, dgram: Bytes) -> Result<(), ConnError> {
+        let (msg, msg_len) = match protocol::decode_message(&dgram) {
+            Ok(v) => v,
+            Err(protocol::ProtocolError::InvalidMessageType(t, _)) => {
+                warn!(msg_type = t, "ignoring unknown message type");
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        debug_assert_eq!(msg_len, dgram.len());
+        trace!(%msg, len = dgram.len(), "received datagram");
+
+        if self.incoming.send(ConnEvent::Datagram(msg)).is_err() {
+            self.start_shutdown();
+        }
+
+        Ok(())
+    }
+
+    fn pump_stream(&mut self, sid: u64) -> Result<(), ConnError> {
+        let mut buf = self.partial_reads.remove(&sid).unwrap_or_default();
+
+        let mut stream_fin = false;
+        match self.conn.recv_stream(stream_id(sid)).read(true) {
+            Ok(mut chunks) => {
+                loop {
+                    match chunks.next(usize::MAX) {
+                        Ok(Some(chunk)) => buf.extend_from_slice(&chunk.bytes),
+                        Ok(None) | Err(ReadError::Reset(_)) => {
+                            stream_fin = true;
+                            break;
+                        }
+                        Err(ReadError::Blocked) => break,
+                    }
+                }
+
+                // Releases flow control credit.
+                let _ = chunks.finalize();
+            }
+            // Already finished.
+            Err(ReadableError::ClosedStream) => return Ok(()),
+            Err(e) => return Err(ConnError::QuicError(e.to_string())),
+        }
+
         // Read messages (there may be multiple).
-        self.scratch.truncate(off);
-        let mut buf = self.scratch.split();
         while !buf.is_empty() {
             let (msg, len) = match protocol::decode_message(&buf) {
                 Ok(v) => v,
@@ -400,60 +501,170 @@ impl Conn {
             );
 
             buf.advance(len);
-            match self.incoming.send(ConnEvent::StreamMessage(sid, msg)) {
-                Ok(()) => {}
-                Err(_) => {
-                    self.start_shutdown()?;
-                    break;
-                }
+            if self
+                .incoming
+                .send(ConnEvent::StreamMessage(sid, msg))
+                .is_err()
+            {
+                self.start_shutdown();
+                return Ok(());
             }
         }
 
-        Ok(stream_fin)
+        if stream_fin {
+            trace!(sid, "stream finished");
+            self.partial_reads.remove(&sid);
+            if self.incoming.send(ConnEvent::StreamClosed(sid)).is_err() {
+                self.start_shutdown();
+            }
+        }
+
+        Ok(())
     }
 
+    /// Sends a message on a stream, opening it first if necessary. Returns
+    /// the message if the stream can't be opened yet.
     fn send_message(
         &mut self,
-        sid: u64,
-        msg: protocol::MessageType,
-        fin: bool,
-    ) -> Result<(), ConnError> {
+        msg: OutgoingMessage,
+    ) -> Result<Option<OutgoingMessage>, ConnError> {
+        let OutgoingMessage { sid, msg, fin } = msg;
+
+        // Streams are opened in order, so open any we skipped over.
+        while self.next_open_sid <= sid {
+            match self.conn.streams().open(Dir::Bi) {
+                Some(id) => {
+                    debug_assert_eq!(u64::from(id), self.next_open_sid);
+                    self.next_open_sid += 4;
+                }
+                None => {
+                    debug!(sid, "stream limit reached; delaying message");
+                    return Ok(Some(OutgoingMessage { sid, msg, fin }));
+                }
+            }
+        }
+
         self.scratch.resize(protocol::MAX_MESSAGE_SIZE, 0);
         let len = protocol::encode_message(&msg, &mut self.scratch)?;
+        let data = &self.scratch[..len];
 
         trace!(sid, %msg, fin, "sending message");
-        match self.conn.stream_send(sid, &self.scratch[..len], fin) {
-            Ok(_) => Ok(()),
-            Err(quiche::Error::Done) | Err(quiche::Error::FinalSize) => {
-                warn!(sid, %msg, "dropping message on blocked stream");
-                if fin {
-                    // Try to close the connection anyway.
-                    let _ = self.conn.stream_send(sid, &[], fin);
-                }
 
-                Ok(())
-            }
-            Err(e) => Err(e.into()),
+        // Data has to go out in order.
+        if let Some(pending) = self.pending_writes.get_mut(&sid) {
+            pending.buf.extend_from_slice(data);
+            pending.fin |= fin;
+            return Ok(None);
         }
+
+        let mut stream = self.conn.send_stream(stream_id(sid));
+        let written = match stream.write(data) {
+            Ok(n) => n,
+            Err(WriteError::Blocked) => 0,
+            Err(WriteError::Stopped(_)) | Err(WriteError::ClosedStream) => {
+                debug!(sid, %msg, "dropping outgoing message for finished stream");
+                return Ok(None);
+            }
+        };
+
+        if written < len {
+            trace!(sid, written, len, "stream blocked");
+            self.pending_writes.insert(
+                sid,
+                PendingWrite {
+                    buf: BytesMut::from(&data[written..]),
+                    fin,
+                },
+            );
+        } else if fin {
+            let _ = stream.finish();
+        }
+
+        Ok(None)
     }
 
-    fn start_shutdown(&mut self) -> Result<(), ConnError> {
-        match self.conn.close(true, 0x00, b"") {
-            Ok(()) | Err(quiche::Error::Done) => (),
-            Err(e) => return Err(e.into()),
+    fn flush_pending_writes(&mut self) {
+        self.pending_writes.retain(|sid, pending| {
+            let mut stream = self.conn.send_stream(stream_id(*sid));
+            match stream.write(&pending.buf) {
+                Ok(n) => pending.buf.advance(n),
+                Err(WriteError::Blocked) => return true,
+                Err(WriteError::Stopped(_)) | Err(WriteError::ClosedStream) => return false,
+            }
+
+            if !pending.buf.is_empty() {
+                return true;
+            }
+
+            if pending.fin {
+                let _ = stream.finish();
+            }
+
+            false
+        });
+    }
+
+    fn start_shutdown(&mut self) {
+        if !self.shutting_down {
+            self.conn
+                .close(time::Instant::now(), VarInt::from_u32(0), Bytes::new());
+            self.shutting_down = true;
         }
-        self.shutting_down = true;
-        Ok(())
     }
 }
 
-fn gen_scid() -> quiche::ConnectionId<'static> {
-    use ring::rand::SecureRandom;
+fn stream_id(sid: u64) -> StreamId {
+    StreamId::from(VarInt::from_u64(sid).expect("invalid stream id"))
+}
 
-    let mut scid = vec![0; quiche::MAX_CONN_ID_LEN];
+/// Accepts any server certificate, but still checks that the server holds the
+/// corresponding private key.
+#[derive(Debug)]
+struct SkipServerVerification(Arc<CryptoProvider>);
 
-    ring::rand::SystemRandom::new().fill(&mut scid[..]).unwrap();
-    quiche::ConnectionId::from_vec(scid)
+impl ServerCertVerifier for SkipServerVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
 }
 
 fn resolve_server(hostport: &str) -> Result<(String, SocketAddr), ConnError> {

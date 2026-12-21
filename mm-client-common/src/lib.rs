@@ -485,12 +485,14 @@ async fn spawn_conn(
         .spawn(move || conn_reactor(incoming_rx, roundtrips_rx, attachments_rx, client))
         .unwrap();
 
-    if ready_rx.await.is_err() {
+    match ready_rx.await {
+        Ok(Ok(())) => (),
+        Ok(Err(e)) => return Err(e.into()),
         // An error occured while spinning up.
-        match thread_handle.join() {
+        Err(_) => match thread_handle.join() {
             Ok(Ok(_)) | Err(_) => return Err(ClientError::Defunct),
             Ok(Err(e)) => return Err(e.into()),
-        }
+        },
     }
 
     Ok(ConnHandle {

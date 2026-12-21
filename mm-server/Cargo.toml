@@ -15,7 +15,6 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 audiopus_sys = { version = "0.2", features = ["static"] }
-boring = "4"
 byteorder = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
@@ -53,12 +52,12 @@ opus = "0.3"
 paste = "1"
 parking_lot = "0.12"
 pathsearch = "0.2"
-quiche = { version = "0.23", features = ["boringssl-boring-crate"] }
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
 rand = "0.8"
 raptorq = "2.0"
 rcgen = "0.12"
 regex = "1"
-ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 scopeguard = "1.2"
 serde = "1"
 serde_json = "1"

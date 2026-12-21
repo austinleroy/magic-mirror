@@ -1,6 +1,6 @@
 # Build footprint backlog
 
-Remaining opportunities to reduce build time, build dependencies, and install footprint. Each item lists what to change, why, and what to watch out for. Already done: removing unused dependencies, precompiling shaders, dropping `nasm`, embedding the overlay font, making the repository a Cargo workspace, and replacing Bevy in `test-apps`.
+Remaining opportunities to reduce build time, build dependencies, and install footprint. Each item lists what to change, why, and what to watch out for. Already done: removing unused dependencies, precompiling shaders, dropping `nasm`, embedding the overlay font, making the repository a Cargo workspace, replacing Bevy in `test-apps`, and replacing `quiche` + BoringSSL with `quinn-proto` + `rustls`.
 
 ## Medium effort
 
@@ -13,21 +13,21 @@ Remaining opportunities to reduce build time, build dependencies, and install fo
   - Port the shared presenter in `test-apps/src/lib.rs` to ash 0.38 and winit 0.30 as well.
   - Drop the imgui `[patch.crates-io]`, add `test-apps` to the workspace members, and delete `test-apps/Cargo.lock`.
 - **Watch out for:** ash 0.38 removed the `builder()` pattern and moved the extension loaders (for example `ash::khr::swapchain::Device`). winit 0.30 replaces `WindowBuilder` with `Window::default_attributes()`.
+
+### Drop `cmake` by linking the system libopus
+
+- **Where:** `mm-server/Cargo.toml` (`audiopus_sys` with the `static` feature).
+- **Why:** Now that BoringSSL is gone, libopus is the only C library built with cmake. The server forces a static build; the client already uses the system libopus through pkg-config when it's installed.
+- **How:** Drop the `static` feature on the server and require `libopus-dev` (or the distro equivalent), or keep `static` only for release builds.
+- **Watch out for:** Release binaries would depend on the system libopus at runtime.
+
 ## Bigger changes
 
-### Replace `quiche` + BoringSSL with `quinn` + `rustls`
+### Follow-ups to the `quinn-proto` migration
 
-- **Where:**
-  - Server: `mm-server/src/server.rs` (connection handling and `self_signed_tls_ctx`), `mm-server/src/server/stream.rs`, `mm-server/src/server/sendmmsg.rs`.
-  - Client: `mm-client-common/src/conn.rs`.
-  - Both `Cargo.toml` files.
-- **Why:** BoringSSL is the largest native (C/C++) build left. It is compiled with cmake (through the `boring` crate, shared by the server and client), and it's why `cmake` is still a build requirement. `quinn` is pure Rust, and `rustls` can use the `ring` crypto library that is already a dependency.
-- **How:** Port the connection and stream code to `quinn` (or `quinn-proto` for the same sans-IO style `quiche` uses with `mio`). Keep the protocol in `mm-protocol` unchanged.
-- **Watch out for:**
-  - `mm-client-common` is also used by the macOS SwiftUI client through UniFFI, so its public API should stay stable.
-  - Check latency, stream prioritization, datagram/FEC behavior (`raptorq`), and the custom `sendmmsg` batching path, since `quinn` has its own UDP batching.
-  - The self-signed certificate setup moves from `boring` to `rcgen` + `rustls`.
-
+- **Test on real networks.** Check latency, datagram loss and FEC (`raptorq`), and throughput at high bitrates against the old `quiche` build. Congestion control is quinn's default (Cubic); BBR is available if it helps.
+- **Use GSO on the server.** `quinn-proto` can build segmented transmits; the server currently splits them and sends each segment with `sendmmsg`. Passing the segment size with `UDP_SEGMENT` would cut syscalls further.
+- **Client pacing.** quinn paces internally, so the client's `TODO` about `SO_TXTIME` is less important, but the client still sends one packet per syscall.
 ### Finish removing FFmpeg from the client
 
 Linux clients now decode with Vulkan Video (`mm-client/src/video/vulkan_decode.rs`), and FFmpeg is an opt-in `ffmpeg` feature. What's left:

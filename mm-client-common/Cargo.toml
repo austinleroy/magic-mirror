@@ -22,11 +22,10 @@ futures = { version = "0.3", features = ["executor"] }
 log = "0.4"
 mio = { version = "1", features = ["net", "os-ext", "os-poll"] }
 prost-types = "0.13"
-# Use the boring crate's BoringSSL (like mm-server), so a workspace build only
-# compiles BoringSSL once.
-quiche = { version = "0.23", features = ["boringssl-boring-crate"] }
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
 raptorq = "2.0"
-ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-platform-verifier = "0.7"
 thiserror = "1"
 tracing = { version = "0.1", features = ["log"] }
 uniffi = { version = "0.28", features = ["cli"] }

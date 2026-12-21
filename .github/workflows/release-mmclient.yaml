@@ -22,12 +22,6 @@ jobs:
             libfontconfig-dev libfreetype-dev libudev-dev
 
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/install-slang
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          target: linux-x86_64
-          version: v2025.5
-
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -64,12 +58,6 @@ jobs:
           brew link ffmpeg@6
 
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/install-slang
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          target: macos-aarch64
-          version: v2024.15.2
-
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -106,12 +94,6 @@ jobs:
           brew link ffmpeg@6
 
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/install-slang
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          target: macos-x86_64
-          version: v2024.15.2
-
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: |

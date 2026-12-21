@@ -25,12 +25,6 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - uses: ./.github/actions/install-slang
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          target: linux-x86_64
-          version: v2025.5
-
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: |

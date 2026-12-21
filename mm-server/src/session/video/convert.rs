@@ -67,15 +67,22 @@ pub struct ConvertPipeline {
 impl ConvertPipeline {
     #[instrument(level = "trace", name = "ConvertPipeline::new", skip_all)]
     pub fn new(vk: Arc<VkContext>, semiplanar: bool) -> anyhow::Result<Self> {
+        // Precompiled by compile-shaders.sh.
         let shader = if semiplanar {
             load_shader(
                 &vk.device,
-                include_bytes!(concat!(env!("OUT_DIR"), "/shaders/convert_semiplanar.spv")),
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/shaders/convert_semiplanar.spv"
+                )),
             )?
         } else {
             load_shader(
                 &vk.device,
-                include_bytes!(concat!(env!("OUT_DIR"), "/shaders/convert_multiplanar.spv")),
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/shaders/convert_multiplanar.spv"
+                )),
             )?
         };
 

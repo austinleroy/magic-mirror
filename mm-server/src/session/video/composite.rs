@@ -98,10 +98,15 @@ impl CompositePipeline {
         };
 
         let pipeline = {
-            let vert_bytes =
-                include_bytes!(concat!(env!("OUT_DIR"), "/shaders/composite_vert.spv"));
-            let frag_bytes =
-                include_bytes!(concat!(env!("OUT_DIR"), "/shaders/composite_frag.spv"));
+            // Precompiled by compile-shaders.sh.
+            let vert_bytes = include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/shaders/composite_vert.spv"
+            ));
+            let frag_bytes = include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/shaders/composite_frag.spv"
+            ));
 
             let vert_shader = load_shader(&vk.device, vert_bytes).context("loading vert.spv")?;
             let frag_shader = load_shader(&vk.device, frag_bytes).context("loading frag.spv")?;

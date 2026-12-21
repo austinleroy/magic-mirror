@@ -5,6 +5,27 @@ on:
     branches: [main]
 name: Tests
 jobs:
+  shaders:
+    name: Check precompiled shaders
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/install-slang
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          target: linux-x86_64
+          version: v2025.5
+
+      - name: compile shaders
+        run: ./compile-shaders.sh
+      - name: check for differences
+        run: |
+          git add --intent-to-add --all
+          git diff --exit-code --stat || {
+            echo "::error::Precompiled shaders are out of date. Run ./compile-shaders.sh and commit the results."
+            exit 1
+          }
+
   tests:
     name: Tests
     runs-on: ubuntu-24.04
@@ -19,12 +40,6 @@ jobs:
             libfontconfig-dev libfreetype-dev libudev-dev
 
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/install-slang
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          target: linux-x86_64
-          version: v2025.5
-
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: |

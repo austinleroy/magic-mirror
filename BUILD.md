@@ -61,3 +61,15 @@ Or using homebrew on macOS:
 ```
 brew install nasm cmake ffmpeg@6 protobuf
 ```
+
+## Shaders
+
+The SPIR-V shaders used by the server, client, and test apps are precompiled and checked into the repository (in each crate's `shaders` directory), so building doesn't require a shader compiler.
+
+If you edit any `.slang` file, regenerate the SPIR-V with [`slangc`](https://github.com/shader-slang/slang/releases) (the same version as CI, currently v2025.5) and commit the results:
+
+```
+./compile-shaders.sh
+```
+
+The script uses `slangc` from `$SLANGC`, `$SLANG_DIR/bin`, or the `PATH`. CI checks that the committed shaders are up to date.

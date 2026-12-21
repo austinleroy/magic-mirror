@@ -349,8 +349,11 @@ impl Renderer {
         };
 
         let pipeline = {
-            let vert_bytes = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/vert.spv"));
-            let frag_bytes = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/frag.spv"));
+            // Precompiled by compile-shaders.sh.
+            let vert_bytes =
+                include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/vert.spv"));
+            let frag_bytes =
+                include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/frag.spv"));
             let vert_shader = load_shader(device, vert_bytes).context("loading vert.spv")?;
             let frag_shader = load_shader(device, frag_bytes).context("loading frag.spv")?;
 

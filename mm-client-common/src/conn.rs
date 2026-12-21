@@ -417,7 +417,11 @@ impl Conn {
                         self.pump_stream(id.into())?;
                     }
                 }
-                Event::Stream(StreamEvent::Stopped { id, .. }) => {
+                Event::Stream(StreamEvent::Stopped { id, error_code }) => {
+                    // Unlike quiche, quinn doesn't reset the send side
+                    // automatically, and the stream isn't freed until it is.
+                    debug!(sid = u64::from(id), %error_code, "stream stopped by server");
+                    let _ = self.conn.send_stream(id).reset(error_code);
                     self.pending_writes.remove(&u64::from(id));
                 }
                 Event::DatagramReceived => {
@@ -512,7 +516,7 @@ impl Conn {
         }
 
         if stream_fin {
-            trace!(sid, "stream finished");
+            debug!(sid, "stream finished by server");
             self.partial_reads.remove(&sid);
             if self.incoming.send(ConnEvent::StreamClosed(sid)).is_err() {
                 self.start_shutdown();

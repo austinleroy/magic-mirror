@@ -76,7 +76,11 @@ impl DecoderInit {
         width: u32,
         height: u32,
     ) -> anyhow::Result<Self> {
-        if vulkan_decode::supports_codec(&vk, codec) {
+        // Lets FFmpeg be compared against the Vulkan decoder.
+        let force_ffmpeg = cfg!(feature = "ffmpeg")
+            && std::env::var_os("MMCLIENT_DECODER").is_some_and(|v| v == "ffmpeg");
+
+        if !force_ffmpeg && vulkan_decode::supports_codec(&vk, codec) {
             debug!(?codec, "using vulkan video decode");
             return Ok(Self::Vulkan(Box::new(vulkan_decode::DecoderInit::new(
                 vk, stream_seq, codec, width, height,

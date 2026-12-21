@@ -51,6 +51,8 @@ To decode with FFmpeg when Vulkan Video isn't available, build with the `ffmpeg`
 cargo build --bin mmclient --features ffmpeg
 ```
 
+With the `ffmpeg` feature, setting `MMCLIENT_DECODER=ffmpeg` makes the client use FFmpeg even if Vulkan Video is available. This is useful for checking whether a video problem comes from the Vulkan decoder.
+
 On ubuntu:
 
 ```

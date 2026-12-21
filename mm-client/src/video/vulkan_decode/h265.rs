@@ -368,13 +368,16 @@ impl H265 {
         info.RefPicSetStCurrAfter = slot_list(&st_curr_after);
         info.RefPicSetLtCurr = slot_list(&lt_curr);
 
-        // Bind each current reference once.
-        let mut bound: Vec<RefPic> = Vec::new();
-        for r in st_curr_before.iter().chain(&st_curr_after).chain(&lt_curr) {
-            if !bound.iter().any(|b| b.slot == r.slot) {
-                bound.push(*r);
-            }
-        }
+        // Bind every picture the RPS keeps, not just the current picture's
+        // references. AMD's firmware (at least) loses DPB pictures that aren't
+        // bound, which breaks hierarchical streams where a picture is kept for
+        // a later one. FFmpeg's Vulkan decoder does the same.
+        let bound: Vec<RefPic> = self
+            .dpb
+            .iter()
+            .filter(|r| r.slot != setup_slot)
+            .copied()
+            .collect();
 
         let (bitstream, slice_offsets) =
             super::annex_b(slices.iter().map(|(_, bytes)| bytes.as_slice()));

@@ -1902,6 +1902,29 @@ mod tests {
             StdPicture::H265 { info, .. } => info.RefPicSetStCurrAfter[0] != 0xff,
             _ => false,
         }));
+
+        // Pictures that the RPS keeps for later pictures are bound too, as
+        // well as the current picture's references.
+        let mut binds_kept = false;
+        for d in &decoded {
+            let StdPicture::H265 { info, .. } = &d.pic.std else {
+                unreachable!()
+            };
+
+            let current: Vec<usize> = info
+                .RefPicSetStCurrBefore
+                .iter()
+                .chain(&info.RefPicSetStCurrAfter)
+                .chain(&info.RefPicSetLtCurr)
+                .filter(|&&s| s != 0xff)
+                .map(|&s| s as usize)
+                .collect();
+
+            assert!(current.iter().all(|s| d.pic.ref_slots.contains(s)));
+            binds_kept |= d.pic.ref_slots.iter().any(|s| !current.contains(s));
+        }
+
+        assert!(binds_kept);
     }
 
     #[test]

@@ -455,8 +455,8 @@ impl Server {
             for client in self.clients.values_mut() {
                 let mut to_close = Vec::new();
                 for (sid, worker) in client.in_flight.iter_mut() {
-                    if client.peer_finished.contains(sid) {
-                        trace!("peer hung up on stream {:?}:{}", client.handle, sid);
+                    if client.peer_finished.contains(sid) && worker.incoming_messages.is_some() {
+                        debug!("peer hung up on stream {:?}:{}", client.handle, sid);
                         worker.incoming_messages.take();
                     }
 
@@ -880,7 +880,11 @@ impl ClientConnection {
                         self.readable.push(sid);
                     }
                 }
-                Event::Stream(StreamEvent::Stopped { id, .. }) => {
+                Event::Stream(StreamEvent::Stopped { id, error_code }) => {
+                    // Unlike quiche, quinn doesn't reset the send side
+                    // automatically, and the stream isn't freed until it is.
+                    debug!(conn = ?self.handle, sid = u64::from(id), %error_code, "stream stopped by client");
+                    let _ = self.conn.send_stream(id).reset(error_code);
                     self.peer_finished.insert(id.into());
                 }
                 Event::ConnectionLost { reason } => {
@@ -939,6 +943,7 @@ impl ClientConnection {
         }
 
         if stream_fin {
+            debug!(conn = ?self.handle, sid, "stream finished by client");
             self.peer_finished.insert(sid);
         }
 

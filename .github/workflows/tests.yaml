@@ -60,3 +60,5 @@ jobs:
         run: (cd mm-protocol && cargo clippy)
       - name: client cargo clippy
         run: (cd mm-client && cargo clippy)
+      - name: client cargo clippy (ffmpeg)
+        run: (cd mm-client && cargo clippy --features ffmpeg)

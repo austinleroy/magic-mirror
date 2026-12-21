@@ -43,6 +43,9 @@ pub struct VkDeviceInfo {
     pub supports_h264: bool,
     pub supports_h265: bool,
     pub supports_av1: bool,
+    /// Whether the device meets the requirements of our Vulkan Video decoder:
+    /// a decode queue, Vulkan 1.3, timeline semaphores, and synchronization2.
+    pub supports_vulkan_decode: bool,
     pub memory_props: vk::PhysicalDeviceMemoryProperties,
     pub host_visible_mem_type_index: u32,
     pub host_mem_is_cached: bool,
@@ -73,6 +76,7 @@ pub struct VkContext {
 impl VkDeviceInfo {
     fn query(
         instance: &ash::Instance,
+        instance_version: (u32, u32),
         surface_loader: &surface::Instance,
         surface: vk::SurfaceKHR,
         device: vk::PhysicalDevice,
@@ -151,12 +155,35 @@ impl VkDeviceInfo {
             selected_extensions.push(ext_video_decode_queue.to_owned());
             selected_extensions.push(ext_video_queue.to_owned());
 
-            if contains(&available_extensions, ext_h264) {
+            // The decode queue family has to support the codec, too.
+            let decode_ops = {
+                let count =
+                    unsafe { instance.get_physical_device_queue_family_properties2_len(device) };
+                let mut video_props = vec![vk::QueueFamilyVideoPropertiesKHR::default(); count];
+                let mut props: Vec<_> = video_props
+                    .iter_mut()
+                    .map(|v| vk::QueueFamilyProperties2::default().push_next(v))
+                    .collect();
+                unsafe {
+                    instance.get_physical_device_queue_family_properties2(device, &mut props)
+                };
+                drop(props);
+
+                decode_family.map_or(vk::VideoCodecOperationFlagsKHR::empty(), |family| {
+                    video_props[family as usize].video_codec_operations
+                })
+            };
+
+            if contains(&available_extensions, ext_h264)
+                && decode_ops.contains(vk::VideoCodecOperationFlagsKHR::DECODE_H264)
+            {
                 supports_h264 = true;
                 selected_extensions.push(ext_h264.to_owned());
             }
 
-            if contains(&available_extensions, ext_h265) {
+            if contains(&available_extensions, ext_h265)
+                && decode_ops.contains(vk::VideoCodecOperationFlagsKHR::DECODE_H265)
+            {
                 supports_h265 = true;
                 selected_extensions.push(ext_h265.to_owned());
             }
@@ -167,6 +194,26 @@ impl VkDeviceInfo {
                 selected_extensions.push(ext_av1.to_owned());
             }
         }
+
+        let supports_vulkan_decode = (supports_h264 || supports_h265) && {
+            let device_version = (
+                vk::api_version_major(props.api_version),
+                vk::api_version_minor(props.api_version),
+            );
+
+            let mut features_12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut features_13 = vk::PhysicalDeviceVulkan13Features::default();
+            if instance_version >= (1, 3) && device_version >= (1, 3) {
+                let mut features = vk::PhysicalDeviceFeatures2::default()
+                    .push_next(&mut features_12)
+                    .push_next(&mut features_13);
+                unsafe { instance.get_physical_device_features2(device, &mut features) };
+            }
+
+            features_12.timeline_semaphore == vk::TRUE
+                && features_13.synchronization2 == vk::TRUE
+                && features_13.dynamic_rendering == vk::TRUE
+        };
 
         // We want HOST_CACHED | HOST_COHERENT, but we can make do with just
         // HOST_VISIBLE.
@@ -207,6 +254,7 @@ impl VkDeviceInfo {
             supports_h264,
             supports_h265,
             supports_av1,
+            supports_vulkan_decode,
             memory_props,
             host_visible_mem_type_index,
             host_mem_is_cached,
@@ -372,7 +420,8 @@ impl VkContext {
             .into_iter()
             .enumerate()
             .flat_map(|(index, dev)| {
-                match VkDeviceInfo::query(&instance, &surface_loader, surface, dev) {
+                match VkDeviceInfo::query(&instance, (major, minor), &surface_loader, surface, dev)
+                {
                     Ok(info) => Some((index as u32, dev, info)),
                     Err(err) => {
                         let device_name = unsafe {
@@ -434,9 +483,6 @@ impl VkContext {
             let mut enabled_1_1_features =
                 vk::PhysicalDeviceVulkan11Features::default().sampler_ycbcr_conversion(true);
 
-            let mut dynamic_rendering_features =
-                vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
-
             let extension_names = device_info
                 .selected_extensions
                 .iter()
@@ -445,8 +491,26 @@ impl VkContext {
             let device_create_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queue_create_infos)
                 .enabled_extension_names(&extension_names)
-                .push_next(&mut enabled_1_1_features)
-                .push_next(&mut dynamic_rendering_features);
+                .push_next(&mut enabled_1_1_features);
+
+            // The Vulkan Video decoder needs timeline semaphores and
+            // synchronization2. Vulkan13Features also covers dynamic rendering,
+            // and can't be combined with the standalone struct.
+            let mut enabled_1_2_features =
+                vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+            let mut enabled_1_3_features = vk::PhysicalDeviceVulkan13Features::default()
+                .synchronization2(true)
+                .dynamic_rendering(true);
+            let mut dynamic_rendering_features =
+                vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
+
+            let device_create_info = if device_info.supports_vulkan_decode {
+                device_create_info
+                    .push_next(&mut enabled_1_2_features)
+                    .push_next(&mut enabled_1_3_features)
+            } else {
+                device_create_info.push_next(&mut dynamic_rendering_features)
+            };
 
             unsafe { instance.create_device(pdevice, &device_create_info, None)? }
         };
@@ -455,8 +519,11 @@ impl VkContext {
         let mut decode_queue = None;
         if device_info.decode_family.is_some() {
             info!(
-                "vulkan video decode support: (h264: {}, h265: {}, av1: {})",
-                device_info.supports_h264, device_info.supports_h265, device_info.supports_av1
+                "vulkan video decode support: (h264: {}, h265: {}, av1: {}, usable: {})",
+                device_info.supports_h264,
+                device_info.supports_h265,
+                device_info.supports_av1,
+                device_info.supports_vulkan_decode,
             );
 
             decode_queue = Some(get_queue_with_command_pool(

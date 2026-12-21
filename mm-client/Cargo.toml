@@ -22,10 +22,11 @@ ash-window = "0.13.0"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 cpal = "0.15"
+cros-codecs = { version = "0.0.6", default-features = false }
 crossbeam-channel = "0.5"
 cstr = "0.2"
-ffmpeg-next = "8"
-ffmpeg-sys-next = "8"
+ffmpeg-next = { version = "8", optional = true }
+ffmpeg-sys-next = { version = "8", optional = true }
 gilrs = "0.10"
 glam = "0.26"
 histo = "1"
@@ -67,5 +68,8 @@ ash-molten = { version = "0.18", optional = true }
 
 [features]
 default = []
+# Decode with FFmpeg (VideoToolbox on macOS, or software) when Vulkan Video
+# decode isn't available. Requires FFmpeg's development libraries.
+ffmpeg = ["dep:ffmpeg-next", "dep:ffmpeg-sys-next"]
 moltenvk_static = ["dep:ash-molten"]
 tracy = ["tracy-client/enable"]

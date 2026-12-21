@@ -28,12 +28,12 @@ Remaining opportunities to reduce build time, build dependencies, and install fo
   - Check latency, stream prioritization, datagram/FEC behavior (`raptorq`), and the custom `sendmmsg` batching path, since `quinn` has its own UDP batching.
   - The self-signed certificate setup moves from `boring` to `rcgen` + `rustls`.
 
-### Decode client video without FFmpeg
+### Finish removing FFmpeg from the client
 
-- **Where:** `mm-client/src/video.rs` and `mm-client/Cargo.toml` (`ffmpeg-next`, `ffmpeg-sys-next`).
-- **Why:** The client links the system FFmpeg libraries, which are a large runtime dependency and complicate installing the client on different distros and architectures. Building `ffmpeg-sys-next` also needs `bindgen` and libclang.
-- **How:**
-  - Decode H.264/H.265 with Vulkan Video, mirroring the server's Vulkan Video encoder.
-  - On macOS, use VideoToolbox, since MoltenVK doesn't expose Vulkan Video.
-  - Consider keeping FFmpeg as an optional software-decode fallback feature for GPUs without Vulkan Video decode.
-- **Watch out for:** This is a large change: bitstream parsing (SPS/PPS/slice headers), DPB management, and per-platform decoders. Driver support for Vulkan Video decode varies.
+Linux clients now decode with Vulkan Video (`mm-client/src/video/vulkan_decode.rs`), and FFmpeg is an opt-in `ffmpeg` feature. What's left:
+
+- **Test the Vulkan decoder on more hardware.** The bitstream handling is unit-tested, but the Vulkan side has only been compiled, not run. AMD (RADV) is the first target. Intel (ANV) and NVIDIA should also be checked, including drivers that report `DPB_AND_OUTPUT_DISTINCT` rather than `DPB_AND_OUTPUT_COINCIDE`. Test with a debug build, which turns on the Vulkan validation layers if they're installed, to catch spec violations.
+- **macOS without FFmpeg.** MoltenVK has no Vulkan Video, so macOS still uses FFmpeg with VideoToolbox. Decoding with VideoToolbox directly (for example, via `objc2-video-toolbox`) and importing the `CVPixelBuffer` through `VK_EXT_metal_objects` would also avoid the current CPU round trip.
+- **A software fallback.** GPUs without Vulkan Video decode need the `ffmpeg` feature. `openh264` could cover H.264; there's no good non-FFmpeg software decoder for H.265.
+- **AV1.** The client accepts `--codec av1`, but the server can't encode it yet. When it can, add `VK_KHR_video_decode_av1` support alongside H.264 and H.265.
+- **Skip the copy.** Decoded pictures are copied from the DPB into the texture the renderer samples. Sampling the DPB layer directly (with a per-frame descriptor) would save a copy per frame, at the cost of more synchronization with the renderer.

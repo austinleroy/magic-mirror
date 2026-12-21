@@ -6,6 +6,7 @@ use std::{sync::Arc, time};
 
 use anyhow::{anyhow, bail};
 use clap::Parser;
+#[cfg(feature = "ffmpeg")]
 use ffmpeg_sys_next as ffmpeg_sys;
 use mm_client::{
     audio,
@@ -526,6 +527,12 @@ impl AttachmentWindow {
                 VideoPacket(packet) => {
                     self.last_frame_received = time::Instant::now();
                     self.video_stream.recv_packet(packet)?;
+
+                    // The decoder lost a reference picture and is waiting for
+                    // a keyframe.
+                    if let Some(stream_seq) = self.video_stream.take_needs_refresh() {
+                        self.needs_refresh = Some(stream_seq);
+                    }
                 }
                 DroppedVideoPacket(dropped) => {
                     // Only request a keyframe once every ten seconds.
@@ -575,9 +582,10 @@ impl AttachmentWindow {
                     #[cfg(not(target_vendor = "apple"))]
                     self.window
                         .set_cursor_grab(winit::window::CursorGrabMode::Locked)
-                        .or_else(|_| { 
+                        .or_else(|_| {
                             debug!("Could not lock cursor. Falling back to confining cursor.");
-                            self.window.set_cursor_grab(winit::window::CursorGrabMode::Confined)
+                            self.window
+                                .set_cursor_grab(winit::window::CursorGrabMode::Confined)
                         })?;
 
                     if let Some(aspect) = self.renderer.get_texture_aspect() {
@@ -599,7 +607,7 @@ impl AttachmentWindow {
                         let pos: winit::dpi::PhysicalPosition<f64> = (x, y).into();
                         self.window.set_cursor_position(pos)?;
                     }
-                    
+
                     #[cfg(target_vendor = "apple")]
                     self.window
                         .set_cursor_grab(winit::window::CursorGrabMode::Locked)?;
@@ -1068,6 +1076,7 @@ fn init_logging() -> anyhow::Result<()> {
     }
 
     // Squash ffmpeg logs.
+    #[cfg(feature = "ffmpeg")]
     unsafe {
         ffmpeg_sys::av_log_set_level(ffmpeg_sys::AV_LOG_QUIET);
         // TODO: the callback has to be variadic, which means using nightly

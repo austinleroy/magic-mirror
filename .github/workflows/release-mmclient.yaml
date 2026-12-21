@@ -17,8 +17,7 @@ jobs:
         run: |
           sudo apt update
           sudo apt install \
-            cmake protobuf-compiler libxkbcommon-dev libwayland-dev libasound2-dev \
-            ffmpeg libavutil-dev libavformat-dev libavdevice-dev libavfilter-dev libudev-dev
+            cmake protobuf-compiler libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
 
       - uses: actions/checkout@v4
       - uses: swatinem/rust-cache@v2
@@ -57,7 +56,7 @@ jobs:
       - uses: swatinem/rust-cache@v2
 
       - name: cargo build
-        run: (cd mm-client && cargo build --bin mmclient --release --features moltenvk_static --target aarch64-apple-darwin)
+        run: (cd mm-client && cargo build --bin mmclient --release --features moltenvk_static,ffmpeg --target aarch64-apple-darwin)
       - name: create release tarball
         run: |-
           mkdir "${RUNNER_TEMP}/${GITHUB_REF_NAME}"
@@ -90,7 +89,7 @@ jobs:
       - uses: swatinem/rust-cache@v2
 
       - name: cargo build
-        run: (cd mm-client && cargo build --bin mmclient --release --features moltenvk_static --target x86_64-apple-darwin)
+        run: (cd mm-client && cargo build --bin mmclient --release --features moltenvk_static,ffmpeg --target x86_64-apple-darwin)
       - name: create release tarball
         run: |-
           mkdir "${RUNNER_TEMP}/${GITHUB_REF_NAME}"

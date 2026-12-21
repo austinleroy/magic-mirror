@@ -756,7 +756,8 @@ impl CPUDecoder {
         if let Some(ctx) = &self.vk.tracy_context {
             if let Some(prev_span) = self.tracy_upload_span.take() {
                 let timestamps = self.upload_ts_pool.fetch_results(&self.vk.device)?;
-                prev_span.upload_timestamp(timestamps[0], timestamps[1]);
+                prev_span.upload_timestamp_start(timestamps[0]);
+                prev_span.upload_timestamp_end(timestamps[1]);
             }
 
             self.tracy_upload_span = Some(ctx.span(tracy_client::span_location!())?);

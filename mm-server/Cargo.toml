@@ -130,6 +130,3 @@ tracy = [
 [dev-dependencies]
 pretty_assertions = "*"
 test-log = { version = "*", features = ["trace"] }
-
-[patch.crates-io]
-mio-timerfd = { git = "https://github.com/colinmarc/mio-timerfd.git" }

@@ -2,16 +2,29 @@
 //
 // SPDX-License-Identifier: MIT
 
-use bevy::{
-    prelude::*,
-    window::{PresentMode, PrimaryWindow, WindowResolution},
-};
+use std::rc::Rc;
+
+use anyhow::anyhow;
+use ash::vk;
 use clap::Parser;
+use gilrs::{Axis, Button, EventType, Gilrs};
+use test_apps::{Presenter, Rect};
+use winit::{
+    dpi::LogicalSize,
+    event::{ElementState, Event, KeyEvent, WindowEvent},
+    event_loop::{ControlFlow, EventLoop},
+    keyboard::{KeyCode, PhysicalKey},
+    window::WindowBuilder,
+};
 
-const BLOCK_SIZE: f32 = 32.0;
-const STARTING_POS: Vec3 = Vec3::new(-BLOCK_SIZE / 2.0, BLOCK_SIZE / 2.0, 0.0);
+/// Size of the block, and of each cell in the 8x8 grid, in logical pixels.
+const BLOCK_SIZE: f64 = 32.0;
+/// Where the block starts in mouse and gamepad mode: the center of the window.
+const STARTING_POS: (f64, f64) = (BLOCK_SIZE * 3.5, BLOCK_SIZE * 3.5);
+/// Stick values smaller than this are ignored.
+const STICK_DEADZONE: f32 = 0.05;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Resource)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InputMode {
     Keyboard,
     Mouse,
@@ -29,10 +42,7 @@ struct Cli {
     gamepad: bool,
 }
 
-#[derive(Component)]
-struct Box(i8);
-
-fn main() {
+fn main() -> anyhow::Result<()> {
     let args = Cli::parse();
 
     let input_mode = match (args.mouse, args.gamepad) {
@@ -45,87 +55,107 @@ fn main() {
         _ => InputMode::Keyboard,
     };
 
-    App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "Latency Test".to_string(),
-                resolution: WindowResolution::new(BLOCK_SIZE * 8.0, BLOCK_SIZE * 8.0),
-                present_mode: PresentMode::Mailbox,
-                ..Default::default()
-            }),
-            ..Default::default()
-        }))
-        .insert_resource(ClearColor(Color::BLACK))
-        .insert_resource(input_mode)
-        .add_systems(Startup, setup)
-        .add_systems(Update, move_box)
-        .run();
-}
-
-fn setup(mut commands: Commands, input_mode: Res<InputMode>) {
-    let starting_pos = if *input_mode == InputMode::Mouse || *input_mode == InputMode::Gamepad {
-        STARTING_POS
+    let mut gilrs = if input_mode == InputMode::Gamepad {
+        Some(Gilrs::new().map_err(|e| anyhow!("failed to initialize gamepad support: {e}"))?)
     } else {
-        // Offscreen.
-        Vec3::new(BLOCK_SIZE * -100.0, BLOCK_SIZE * 100.0, 0.0)
+        None
     };
 
-    commands.spawn(Camera2d::default());
-    commands.spawn((
-        Sprite {
-            color: Color::WHITE,
-            custom_size: Some(Vec2::new(BLOCK_SIZE, BLOCK_SIZE)),
-            anchor: bevy::sprite::Anchor::TopLeft,
-            ..default()
-        },
-        Transform::from_translation(starting_pos),
-        Box(-1),
-    ));
-}
+    let event_loop = EventLoop::new()?;
+    let window = Rc::new(
+        WindowBuilder::new()
+            .with_title("Latency Test")
+            .with_inner_size(LogicalSize::new(BLOCK_SIZE * 8.0, BLOCK_SIZE * 8.0))
+            .build(&event_loop)?,
+    );
 
-fn move_box(
-    keyboard_input: Res<ButtonInput<KeyCode>>,
-    input_mode: Res<InputMode>,
-    gamepads: Query<&Gamepad>,
-    q_windows: Query<&Window, With<PrimaryWindow>>,
-    q_camera: Query<(&Camera, &GlobalTransform)>,
-    mut q_box: Query<(&mut Box, &mut Transform)>,
-) {
-    let (mut b, mut transform) = q_box.single_mut();
-    let window = q_windows.single();
-    let (camera, camera_transform) = q_camera.single();
+    let mut presenter = Presenter::new(
+        window.clone(),
+        &[
+            vk::PresentModeKHR::MAILBOX,
+            vk::PresentModeKHR::IMMEDIATE,
+            vk::PresentModeKHR::FIFO,
+        ],
+    )?;
 
-    match *input_mode {
-        InputMode::Gamepad => {
-            for gamepad in &gamepads {
-                if gamepad.just_pressed(GamepadButton::South) {
-                    transform.translation = STARTING_POS;
+    // The top-left corner of the block, in logical pixels.
+    let mut pos = if input_mode == InputMode::Keyboard {
+        // Offscreen until the first keypress.
+        (BLOCK_SIZE * -100.0, BLOCK_SIZE * -100.0)
+    } else {
+        STARTING_POS
+    };
+    let mut cell: i8 = -1;
+
+    // Redraw as fast as possible, to keep latency low.
+    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.run(move |event, elwt| match event {
+        Event::AboutToWait => window.request_redraw(),
+        Event::WindowEvent { event, .. } => match event {
+            WindowEvent::CloseRequested => elwt.exit(),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => presenter.resize(),
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(KeyCode::Space),
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                ..
+            } if input_mode == InputMode::Keyboard => {
+                cell = (cell + 1) % 64;
+                let (x, y) = (cell % 8, cell / 8);
+                pos = (BLOCK_SIZE * x as f64, BLOCK_SIZE * y as f64);
+            }
+            WindowEvent::CursorMoved { position, .. } if input_mode == InputMode::Mouse => {
+                let position = position.to_logical::<f64>(window.scale_factor());
+                pos = (position.x - BLOCK_SIZE / 2.0, position.y - BLOCK_SIZE / 2.0);
+            }
+            WindowEvent::RedrawRequested => {
+                if let Some(gilrs) = gilrs.as_mut() {
+                    while let Some(ev) = gilrs.next_event() {
+                        if let EventType::ButtonPressed(Button::South, _) = ev.event {
+                            pos = STARTING_POS;
+                        }
+                    }
+
+                    for (_, gamepad) in gilrs.gamepads() {
+                        let rx = deadzone(gamepad.value(Axis::RightStickX));
+                        let ry = deadzone(gamepad.value(Axis::RightStickY));
+
+                        // Stick Y points up, window Y points down.
+                        pos.0 += rx as f64;
+                        pos.1 -= ry as f64;
+                    }
                 }
 
-                let rx = gamepad.get(GamepadAxis::RightStickX).unwrap();
-                let ry = gamepad.get(GamepadAxis::RightStickY).unwrap();
-                transform.translation += Vec3::new(rx, ry, 0.0);
-            }
-        }
-        InputMode::Mouse => {
-            if let Some(position) = window
-                .cursor_position()
-                .and_then(|cursor| camera.viewport_to_world(camera_transform, cursor).ok())
-                .map(|ray| ray.origin.truncate())
-            {
-                transform.translation.x = position.x - BLOCK_SIZE / 2.0;
-                transform.translation.y = position.y + BLOCK_SIZE / 2.0;
-            }
-        }
-        InputMode::Keyboard => {
-            if keyboard_input.just_pressed(KeyCode::Space) {
-                b.0 = (b.0 + 1) % 64;
-                let y = b.0 / 8;
-                let x = b.0 % 8;
+                let scale = window.scale_factor();
+                let block = Rect {
+                    x: (pos.0 * scale).round() as i32,
+                    y: (pos.1 * scale).round() as i32,
+                    width: (BLOCK_SIZE * scale).round() as u32,
+                    height: (BLOCK_SIZE * scale).round() as u32,
+                    color: [1.0, 1.0, 1.0, 1.0],
+                };
 
-                transform.translation.x = BLOCK_SIZE * (-4.0 + x as f32);
-                transform.translation.y = BLOCK_SIZE * (4.0 - y as f32);
+                if let Err(e) = presenter.draw([0.0, 0.0, 0.0, 1.0], &[block]) {
+                    eprintln!("render failed: {e:#}");
+                    elwt.exit();
+                }
             }
-        }
+            _ => (),
+        },
+        _ => (),
+    })?;
+
+    Ok(())
+}
+
+fn deadzone(value: f32) -> f32 {
+    if value.abs() < STICK_DEADZONE {
+        0.0
+    } else {
+        value
     }
 }

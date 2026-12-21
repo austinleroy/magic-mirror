@@ -14,10 +14,6 @@ jobs:
           submodules: true
 
       - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            mm-protocol
-            mm-client-common
 
       - name: install protoc
         run: |

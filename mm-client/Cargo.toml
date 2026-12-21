@@ -44,7 +44,7 @@ simple_moving_average = "1"
 tabwriter = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["time", "env-filter"] }
-tracy-client = { version = "0.17", default-features = false }
+tracy-client = { version = "0.18", default-features = false }
 tracing-tracy = { version = "0.11", default-features = false }
 
 [dependencies.mm-protocol]

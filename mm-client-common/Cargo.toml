@@ -22,7 +22,9 @@ futures = { version = "0.3", features = ["executor"] }
 log = "0.4"
 mio = { version = "1", features = ["net", "os-ext", "os-poll"] }
 prost-types = "0.13"
-quiche = "0.23"
+# Use the boring crate's BoringSSL (like mm-server), so a workspace build only
+# compiles BoringSSL once.
+quiche = { version = "0.23", features = ["boringssl-boring-crate"] }
 raptorq = "2.0"
 ring = "0.17"
 thiserror = "1"

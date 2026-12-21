@@ -2,192 +2,165 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Adapted from:
-// https://bevyengine.org/examples/camera/first-person-view-model/
+//! Tests pointer locking. The cursor starts locked and hidden, and relative
+//! mouse motion pans a checkerboard, the way mouse look turns a camera in a
+//! first-person game. Escape toggles the lock.
 
-use bevy::color::palettes::tailwind;
-use bevy::input::mouse::MouseMotion;
-use bevy::pbr::NotShadowCaster;
-use bevy::prelude::*;
-use bevy::render::view::RenderLayers;
-use bevy::window::{CursorGrabMode, PrimaryWindow};
+use std::rc::Rc;
 
-fn main() {
-    App::new()
-        .add_plugins(DefaultPlugins)
-        .add_systems(Startup, (spawn_view_model, spawn_world_model, spawn_lights))
-        .add_systems(Update, (move_player, toggle_cursor_lock, update_cursor))
-        .insert_resource(CursorLocked(true))
-        .run();
-}
+use ash::vk;
+use test_apps::{Presenter, Rect};
+use winit::{
+    dpi::LogicalSize,
+    event::{DeviceEvent, ElementState, Event, KeyEvent, WindowEvent},
+    event_loop::{ControlFlow, EventLoop},
+    keyboard::{KeyCode, PhysicalKey},
+    window::{CursorGrabMode, Window, WindowBuilder},
+};
 
-#[derive(Debug, Component)]
-struct Player;
+/// Checkerboard tile size, in logical pixels.
+const TILE_SIZE: f64 = 64.0;
 
-#[derive(Debug, Component, Deref, DerefMut)]
-struct CameraSensitivity(Vec2);
+const BACKGROUND: [f32; 4] = [0.06, 0.09, 0.16, 1.0];
+const TILE: [f32; 4] = [0.2, 0.25, 0.33, 1.0];
+// Tailwind teal-200 and rose-300, as in the original Bevy scene.
+const CROSSHAIR_LOCKED: [f32; 4] = [0.6, 0.96, 0.89, 1.0];
+const CROSSHAIR_UNLOCKED: [f32; 4] = [0.99, 0.64, 0.69, 1.0];
 
-impl Default for CameraSensitivity {
-    fn default() -> Self {
-        Self(
-            // These factors are just arbitrary mouse sensitivity values.
-            // It's often nicer to have a faster horizontal sensitivity than vertical.
-            // We use a component for them so that we can make them user-configurable at runtime
-            // for accessibility reasons.
-            // It also allows you to inspect them in an editor if you `Reflect` the component.
-            Vec2::new(0.003, 0.002),
-        )
-    }
-}
+fn main() -> anyhow::Result<()> {
+    let event_loop = EventLoop::new()?;
+    let window = Rc::new(
+        WindowBuilder::new()
+            .with_title("Cursor Lock Test")
+            .with_inner_size(LogicalSize::new(1280.0, 720.0))
+            .build(&event_loop)?,
+    );
 
-#[derive(Debug, Component)]
-struct WorldModelCamera;
+    let mut presenter = Presenter::new(window.clone(), &[vk::PresentModeKHR::FIFO])?;
 
-#[derive(Debug, Resource)]
-struct CursorLocked(bool);
+    eprintln!("press escape to toggle the cursor lock");
+    let mut locked = true;
+    set_cursor_lock(&window, locked);
 
-/// Used implicitly by all entities without a `RenderLayers` component.
-/// Our world model camera and all objects other than the player are on this
-/// layer. The light source belongs to both layers.
-const DEFAULT_RENDER_LAYER: usize = 0;
+    // How far the view has panned, in logical pixels.
+    let mut offset = (0.0_f64, 0.0_f64);
 
-/// Used by the view model camera and the player's arm.
-/// The light source belongs to both layers.
-const VIEW_MODEL_RENDER_LAYER: usize = 1;
-
-fn spawn_view_model(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
-    let arm = meshes.add(Cuboid::new(0.1, 0.1, 0.5));
-    let arm_material = materials.add(Color::from(tailwind::TEAL_200));
-
-    commands
-        .spawn((
-            Player,
-            CameraSensitivity::default(),
-            Transform::from_xyz(0.0, 1.0, 0.0),
-            Visibility::default(),
-        ))
-        .with_children(|parent| {
-            parent.spawn((
-                WorldModelCamera,
-                Camera3d::default(),
-                Projection::from(PerspectiveProjection {
-                    fov: 90.0_f32.to_radians(),
-                    ..default()
-                }),
-            ));
-
-            // Spawn view model camera.
-            parent.spawn((
-                Camera3d::default(),
-                Camera {
-                    // Bump the order to render on top of the world model.
-                    order: 1,
-                    ..default()
-                },
-                Projection::from(PerspectiveProjection {
-                    fov: 70.0_f32.to_radians(),
-                    ..default()
-                }),
-                // Only render objects belonging to the view model.
-                RenderLayers::layer(VIEW_MODEL_RENDER_LAYER),
-            ));
-
-            // Spawn the player's right arm.
-            parent.spawn((
-                Mesh3d(arm),
-                MeshMaterial3d(arm_material),
-                Transform::from_xyz(0.2, -0.1, -0.25),
-                // Ensure the arm is only rendered by the view model camera.
-                RenderLayers::layer(VIEW_MODEL_RENDER_LAYER),
-                // The arm is free-floating, so shadows would look weird.
-                NotShadowCaster,
-            ));
-        });
-}
-
-fn spawn_world_model(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
-    let floor = meshes.add(Plane3d::new(Vec3::Y, Vec2::splat(10.0)));
-    let cube = meshes.add(Cuboid::new(2.0, 0.5, 1.0));
-    let material = materials.add(Color::WHITE);
-
-    // The world model camera will render the floor and the cubes spawned in this
-    // system. Assigning no `RenderLayers` component defaults to layer 0.
-
-    commands.spawn((Mesh3d(floor), MeshMaterial3d(material.clone())));
-
-    commands.spawn((
-        Mesh3d(cube.clone()),
-        MeshMaterial3d(material.clone()),
-        Transform::from_xyz(0.0, 0.25, -3.0),
-    ));
-
-    commands.spawn((
-        Mesh3d(cube),
-        MeshMaterial3d(material),
-        Transform::from_xyz(0.75, 1.75, 0.0),
-    ));
-}
-
-fn spawn_lights(mut commands: Commands) {
-    commands.spawn((
-        PointLight {
-            color: Color::from(tailwind::ROSE_300),
-            shadows_enabled: true,
-            ..default()
+    event_loop.set_control_flow(ControlFlow::Wait);
+    window.request_redraw();
+    event_loop.run(move |event, elwt| match event {
+        Event::DeviceEvent {
+            event: DeviceEvent::MouseMotion { delta },
+            ..
+        } if locked => {
+            // Like turning a camera, the world moves opposite to the mouse.
+            offset.0 -= delta.0;
+            offset.1 -= delta.1;
+            window.request_redraw();
+        }
+        Event::WindowEvent { event, .. } => match event {
+            WindowEvent::CloseRequested => elwt.exit(),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                presenter.resize();
+                window.request_redraw();
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(KeyCode::Escape),
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                ..
+            } => {
+                locked = !locked;
+                set_cursor_lock(&window, locked);
+                window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                let rects = scene(&window, offset, locked);
+                if let Err(e) = presenter.draw(BACKGROUND, &rects) {
+                    eprintln!("render failed: {e:#}");
+                    elwt.exit();
+                }
+            }
+            _ => (),
         },
-        Transform::from_xyz(-2.0, 4.0, -0.75),
-        // The light source illuminates both the world model and the view model.
-        RenderLayers::from_layers(&[DEFAULT_RENDER_LAYER, VIEW_MODEL_RENDER_LAYER]),
-    ));
+        _ => (),
+    })?;
+
+    Ok(())
 }
 
-fn move_player(
-    mut mouse_motion: EventReader<MouseMotion>,
-    mut player: Query<&mut Transform, With<Player>>,
-    cursor_locked: Res<CursorLocked>,
-) {
-    if !cursor_locked.0 {
-        return;
+fn set_cursor_lock(window: &Window, locked: bool) {
+    if locked {
+        // Not every platform supports locking (X11 doesn't), so fall back to
+        // confining the cursor to the window.
+        if let Err(e) = window
+            .set_cursor_grab(CursorGrabMode::Locked)
+            .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+        {
+            eprintln!("failed to grab cursor: {e}");
+        }
+    } else if let Err(e) = window.set_cursor_grab(CursorGrabMode::None) {
+        eprintln!("failed to release cursor: {e}");
     }
 
-    let mut transform = player.single_mut();
-    for motion in mouse_motion.read() {
-        let yaw = -motion.delta.x * 0.003;
-        let pitch = -motion.delta.y * 0.002;
-        // Order of rotations is important, see <https://gamedev.stackexchange.com/a/136175/103059>
-        transform.rotate_y(yaw);
-        transform.rotate_local_x(pitch);
-    }
+    window.set_cursor_visible(!locked);
 }
 
-fn toggle_cursor_lock(input: Res<ButtonInput<KeyCode>>, mut cursor_locked: ResMut<CursorLocked>) {
-    if input.just_pressed(KeyCode::Escape) {
-        cursor_locked.0 = !cursor_locked.0
-    }
-}
+/// The checkerboard, panned by `offset`, with a crosshair in the center.
+fn scene(window: &Window, offset: (f64, f64), locked: bool) -> Vec<Rect> {
+    let scale = window.scale_factor();
+    let size = window.inner_size().to_logical::<f64>(scale);
+    let to_px = |v: f64| (v * scale).round() as i32;
+    let mut rects = Vec::new();
 
-fn update_cursor(
-    cursor_locked: Res<CursorLocked>,
-    mut q_windows: Query<&mut Window, With<PrimaryWindow>>,
-) {
-    if !cursor_locked.is_changed() {
-        return;
+    // Tiles whose world position is (i, j) * TILE_SIZE are drawn at that
+    // position plus the offset. Only draw the visible ones.
+    let first_i = (-offset.0 / TILE_SIZE).floor() as i64;
+    let first_j = (-offset.1 / TILE_SIZE).floor() as i64;
+    let count_i = (size.width / TILE_SIZE).ceil() as i64 + 1;
+    let count_j = (size.height / TILE_SIZE).ceil() as i64 + 1;
+    let tile_px = (TILE_SIZE * scale).round() as u32;
+
+    for j in first_j..first_j + count_j {
+        for i in first_i..first_i + count_i {
+            if (i + j).rem_euclid(2) != 0 {
+                continue;
+            }
+
+            rects.push(Rect {
+                x: to_px(i as f64 * TILE_SIZE + offset.0),
+                y: to_px(j as f64 * TILE_SIZE + offset.1),
+                width: tile_px,
+                height: tile_px,
+                color: TILE,
+            });
+        }
     }
 
-    let mut primary_window = q_windows.single_mut();
-    if cursor_locked.0 {
-        primary_window.cursor_options.grab_mode = CursorGrabMode::Locked;
-        primary_window.cursor_options.visible = false;
+    let color = if locked {
+        CROSSHAIR_LOCKED
     } else {
-        primary_window.cursor_options.grab_mode = CursorGrabMode::None;
-        primary_window.cursor_options.visible = true;
-    }
+        CROSSHAIR_UNLOCKED
+    };
+    let (cx, cy) = (size.width / 2.0, size.height / 2.0);
+    let (arm, thickness) = (12.0, 2.0);
+    rects.push(Rect {
+        x: to_px(cx - arm),
+        y: to_px(cy - thickness / 2.0),
+        width: to_px(arm * 2.0) as u32,
+        height: to_px(thickness) as u32,
+        color,
+    });
+    rects.push(Rect {
+        x: to_px(cx - thickness / 2.0),
+        y: to_px(cy - arm),
+        width: to_px(thickness) as u32,
+        height: to_px(arm * 2.0) as u32,
+        color,
+    });
+
+    rects
 }

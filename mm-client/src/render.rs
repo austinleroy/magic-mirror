@@ -675,7 +675,8 @@ impl Renderer {
         if let Some(ctx) = &self.vk.tracy_context {
             if let Some(span) = frame.tracy_span.take() {
                 let timestamps = frame.ts_pool.fetch_results(device)?;
-                span.upload_timestamp(timestamps[0], timestamps[1]);
+                span.upload_timestamp_start(timestamps[0]);
+                span.upload_timestamp_end(timestamps[1]);
             }
 
             frame.tracy_span = Some(ctx.span(span_location!())?);

@@ -123,3 +123,5 @@ Then you should be good to go:
 cd mm-server
 cargo build --bin mmserver [--release]
 ```
+
+The repository is a Cargo workspace, so build output goes to the `target` directory at the repository root (for example, `target/release/mmserver`).

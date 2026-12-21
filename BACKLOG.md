@@ -1,27 +1,18 @@
 # Build footprint backlog
 
-Remaining opportunities to reduce build time, build dependencies, and install footprint. Each item lists what to change, why, and what to watch out for. The quick wins (removing unused dependencies, precompiling shaders, dropping `nasm`, embedding the overlay font) are already done.
+Remaining opportunities to reduce build time, build dependencies, and install footprint. Each item lists what to change, why, and what to watch out for. Already done: removing unused dependencies, precompiling shaders, dropping `nasm`, embedding the overlay font, making the repository a Cargo workspace, and replacing Bevy in `test-apps`.
 
 ## Medium effort
 
-### Make the repository a Cargo workspace
+### Bring `test-apps` into the workspace
 
-- **Where:** a new root `Cargo.toml` with `mm-server`, `mm-client`, `mm-client-common`, `mm-protocol`, `mm-docgen`, and possibly `test-apps` as members.
-- **Why:** Each crate currently has its own `Cargo.lock` and `target/` directory, so shared heavy dependencies (BoringSSL, libopus, prost) build separately for each one.
+- **Where:** `test-apps/bin/color.rs`, `test-apps/src/lib.rs`, `test-apps/Cargo.toml`, and the root `Cargo.toml` (`exclude`).
+- **Why:** `test-apps` is excluded from the workspace and keeps its own `Cargo.lock`, because `color-test` uses a patched imgui 0.11 (`colinmarc/imgui-rs`). `imgui-sys` declares `links = "imgui"`, so it can't share a lock file with `mm-client`'s imgui 0.12.
 - **How:**
-  - Add the workspace and merge the lock files.
-  - Move the `[patch.crates-io]` sections into the root manifest (patches only apply at the workspace root).
-  - Update CI `rust-cache` workspaces and the `cd <crate> && cargo ...` steps.
-  - Also make `mm-client-common` use `quiche` with the `boringssl-boring-crate` feature like the server, and pin one `quiche` version (the client resolves 0.23.2, the server 0.23.4). Otherwise the client still builds its own vendored BoringSSL.
-- **Watch out for:** Licenses differ by crate (BUSL-1.1 for the server, MIT for the others), which is fine in one workspace but worth keeping visible. Merging lock files will unify some dependency versions, so test the client and server afterwards.
-
-### Replace Bevy in `test-apps`
-
-- **Where:** `test-apps/bin/latency.rs` and `test-apps/bin/cursorlock.rs`, and `test-apps/Cargo.toml`.
-- **Why:** Bevy 0.15 accounts for most of the ~450 packages in `test-apps/Cargo.lock`. That includes a second graphics stack (wgpu, naga), plus duplicate `winit` (0.29/0.30), `ash` (0.37/0.38), and `glam` (0.27/0.29) versions. The two programs are small (about 4 KB and 6 KB of source).
-- **How:** Rewrite them with `winit` + `ash`, reusing the setup in `test-apps/bin/color.rs`. Precompile any new shaders with `compile-shaders.sh`.
-- **Watch out for:** These are developer-only tools (not built in CI or released), so this only helps people who build the test apps.
-
+  - Port `color.rs` to the versions `mm-client` uses: imgui 0.12, `imgui-winit-support` 0.13, `imgui-rs-vulkan-renderer` 1.16, ash 0.38, and winit 0.30.
+  - Port the shared presenter in `test-apps/src/lib.rs` to ash 0.38 and winit 0.30 as well.
+  - Drop the imgui `[patch.crates-io]`, add `test-apps` to the workspace members, and delete `test-apps/Cargo.lock`.
+- **Watch out for:** ash 0.38 removed the `builder()` pattern and moved the extension loaders (for example `ash::khr::swapchain::Device`). winit 0.30 replaces `WindowBuilder` with `Window::default_attributes()`.
 ## Bigger changes
 
 ### Replace `quiche` + BoringSSL with `quinn` + `rustls`
@@ -30,7 +21,7 @@ Remaining opportunities to reduce build time, build dependencies, and install fo
   - Server: `mm-server/src/server.rs` (connection handling and `self_signed_tls_ctx`), `mm-server/src/server/stream.rs`, `mm-server/src/server/sendmmsg.rs`.
   - Client: `mm-client-common/src/conn.rs`.
   - Both `Cargo.toml` files.
-- **Why:** BoringSSL is the largest native (C/C++) build left. It is compiled with cmake for both the server (`boring` crate) and the client (`quiche` vendored), and it's why `cmake` is still a build requirement. `quinn` is pure Rust, and `rustls` can use the `ring` crypto library that is already a dependency.
+- **Why:** BoringSSL is the largest native (C/C++) build left. It is compiled with cmake (through the `boring` crate, shared by the server and client), and it's why `cmake` is still a build requirement. `quinn` is pure Rust, and `rustls` can use the `ring` crypto library that is already a dependency.
 - **How:** Port the connection and stream code to `quinn` (or `quinn-proto` for the same sans-IO style `quiche` uses with `mio`). Keep the protocol in `mm-protocol` unchanged.
 - **Watch out for:**
   - `mm-client-common` is also used by the macOS SwiftUI client through UniFFI, so its public API should stay stable.

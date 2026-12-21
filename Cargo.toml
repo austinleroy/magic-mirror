@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "mm-client",
+    "mm-client-common",
+    "mm-docgen",
+    "mm-protocol",
+    "mm-server",
+]
+# test-apps uses an older, patched imgui that conflicts with mm-client's, so it
+# keeps its own Cargo.lock.
+exclude = ["test-apps"]
+
+[patch.crates-io]
+mio-timerfd = { git = "https://github.com/colinmarc/mio-timerfd.git" }

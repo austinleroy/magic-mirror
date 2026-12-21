@@ -26,18 +26,13 @@ jobs:
           fetch-tags: true
 
       - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            mm-server
-            mm-client
-            mm-protocol
 
       - name: cargo build
         run: (cd mm-server && cargo build --bin mmserver --release --target x86_64-unknown-linux-gnu)
       - name: create release tarball
         run: |-
           mkdir "${RUNNER_TEMP}/${GITHUB_REF_NAME}"
-          cp -r mm-server/target/x86_64-unknown-linux-gnu/release/mmserver \
+          cp -r target/x86_64-unknown-linux-gnu/release/mmserver \
             README.md CHANGELOG.md mmserver.default.toml \
             "${RUNNER_TEMP}/${GITHUB_REF_NAME}"
           cp LICENSES/BUSL-1.1.txt "${RUNNER_TEMP}/${GITHUB_REF_NAME}/LICENSE.txt"

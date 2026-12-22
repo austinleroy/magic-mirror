@@ -352,6 +352,10 @@ impl Reactor {
                         }
                     }
                     CHILD if event.is_read_closed() => {
+                        // Save any output the child wrote just before exiting,
+                        // which usually explains why it exited.
+                        dump_child_output(&mut child_output, &mut self.child_debug_log);
+
                         self.child.wait()?;
                         self.session_handle.kick_clients();
 

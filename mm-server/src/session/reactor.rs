@@ -12,7 +12,7 @@ use std::{
 use anyhow::{bail, Context as _};
 use crossbeam_channel as crossbeam;
 use lazy_static::lazy_static;
-use tracing::{debug, trace, trace_span};
+use tracing::{debug, trace, trace_span, warn};
 
 use super::{
     audio,
@@ -110,11 +110,19 @@ impl Reactor {
         let dh = display.handle();
         compositor::create_globals(&dh);
 
-        let mut container = Container::new(
-            app_config.command.clone(),
-            app_config.home_isolation_mode.clone(),
-        )
-        .context("initializing container")?;
+        let command = if app_config.session_bus {
+            let dbus_run_session = pathsearch::find_executable_in_path("dbus-run-session");
+            if dbus_run_session.is_none() {
+                warn!("dbus-run-session not found; running the app without a session bus");
+            }
+
+            with_session_bus(&app_config.command, dbus_run_session)
+        } else {
+            app_config.command.clone()
+        };
+
+        let mut container = Container::new(command, app_config.home_isolation_mode.clone())
+            .context("initializing container")?;
 
         for (k, v) in &app_config.env {
             container.set_env(k, v);
@@ -764,6 +772,27 @@ impl Reactor {
     }
 }
 
+/// Wraps the command with `dbus-run-session`, which runs it with a private
+/// session bus, unless it's already wrapped.
+fn with_session_bus(command: &[OsString], dbus_run_session: Option<PathBuf>) -> Vec<OsString> {
+    let Some(dbus_run_session) = dbus_run_session else {
+        return command.to_vec();
+    };
+
+    let already_wrapped = command
+        .first()
+        .and_then(|exe| Path::new(exe).file_name())
+        .is_some_and(|name| name == "dbus-run-session");
+    if already_wrapped {
+        return command.to_vec();
+    }
+
+    [dbus_run_session.into_os_string(), "--".into()]
+        .into_iter()
+        .chain(command.iter().cloned())
+        .collect()
+}
+
 fn gen_socket_name() -> OsString {
     use rand::Rng;
     let id: u64 = rand::thread_rng().gen();
@@ -825,5 +854,31 @@ fn save_glxinfo_eglinfo(
             let _ = std::fs::write(bug_report_dir.as_ref().join("eglinfo.log"), output.stdout);
         }
         Err(e) => debug!("failed to run eglinfo: {:#}", e),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn session_bus_wrapping() {
+        let dbus = Some(PathBuf::from("/usr/bin/dbus-run-session"));
+
+        assert_eq!(
+            with_session_bus(&args(&["steam", "-gamepadui"]), dbus.clone()),
+            args(&["/usr/bin/dbus-run-session", "--", "steam", "-gamepadui"])
+        );
+
+        // Configs that already use dbus-run-session aren't wrapped twice.
+        let wrapped = args(&["dbus-run-session", "--", "steam"]);
+        assert_eq!(with_session_bus(&wrapped, dbus), wrapped);
+
+        // Without dbus-run-session, the command runs as-is.
+        assert_eq!(with_session_bus(&args(&["steam"]), None), args(&["steam"]));
     }
 }

@@ -168,6 +168,15 @@ video_fec_ratios = [0.15]
 ## If unset, defaults to `default_app_settings.tmp_home`.
 # tmp_home = false
 
+## Start a private D-Bus session bus for the application, by running it with
+## `dbus-run-session`. Many applications (including Steam) need a session bus
+## to start. The bus is separate from your desktop session's bus, and only
+## lives as long as the application. If `dbus-run-session` isn't installed, the
+## application runs without one.
+##
+## If unset, defaults to `default_app_settings.session_bus`.
+# session_bus = true
+
 ## ***----------------------***
 ## *** Default App Settings ***
 ## ***----------------------***
@@ -181,3 +190,4 @@ force_1x_scale = false
 session_timeout = 3600 # 1h
 isolate_home = true
 tmp_home = false
+session_bus = true

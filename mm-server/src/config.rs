@@ -104,6 +104,7 @@ mod parsed {
         pub(super) session_timeout: Option<NonZeroOrInf>,
         pub(super) isolate_home: Option<bool>,
         pub(super) tmp_home: Option<bool>,
+        pub(super) session_bus: Option<bool>,
     }
 
     #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -120,6 +121,7 @@ mod parsed {
         pub(super) isolate_home: Option<bool>,
         pub(super) shared_home_name: Option<String>,
         pub(super) tmp_home: Option<bool>,
+        pub(super) session_bus: Option<bool>,
     }
 }
 
@@ -157,6 +159,7 @@ pub struct AppConfig {
     pub force_1x_scale: bool,
     pub session_timeout: Option<time::Duration>,
     pub home_isolation_mode: HomeIsolationMode,
+    pub session_bus: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -460,6 +463,7 @@ fn validate_app(
         force_1x_scale: app.force_1x_scale.or(defaults.force_1x_scale).unwrap(),
         session_timeout,
         home_isolation_mode,
+        session_bus: app.session_bus.or(defaults.session_bus).unwrap(),
     })
 }
 
@@ -513,6 +517,7 @@ mod test {
             force_1x_scale: false,
             session_timeout: Some(time::Duration::from_secs(3600)),
             home_isolation_mode: HomeIsolationMode::Unisolated,
+            session_bus: true,
         };
     }
 
@@ -551,6 +556,20 @@ mod test {
             .insert("example".to_string(), EXAMPLE_APP.clone());
 
         assert_eq!(config, expected);
+    }
+
+    #[test]
+    fn session_bus_override() {
+        let config = config_from_str(
+            r#"
+            [apps.example]
+            command = ["echo", "hello"]
+            session_bus = false
+            "#,
+        )
+        .unwrap();
+
+        assert!(!config.apps["example"].session_bus);
     }
 
     #[test]

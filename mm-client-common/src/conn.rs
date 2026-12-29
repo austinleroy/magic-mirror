@@ -3,11 +3,10 @@
 // SPDX-License-Identifier: MIT
 
 mod hostport;
+mod udp;
 
 const DEFAULT_PORT: u16 = 9599;
 const MAX_QUIC_PACKET_SIZE: u16 = 1350;
-/// Large enough for any UDP datagram we might receive.
-const RECV_BUFFER_SIZE: usize = 65536;
 
 const SOCKET: mio::Token = mio::Token(0);
 const WAKER: mio::Token = mio::Token(1);
@@ -103,9 +102,8 @@ struct PendingWrite {
 
 pub(crate) struct Conn {
     scratch: BytesMut,
-    recv_buf: Vec<u8>,
     send_buf: Vec<u8>,
-    socket: mio::net::UdpSocket,
+    io: udp::UdpIo,
     poll: mio::Poll,
     waker: Arc<mio::Waker>,
 
@@ -149,7 +147,7 @@ impl Conn {
             std::net::SocketAddr::V6(_) => "[::]:0",
         };
 
-        let mut socket = mio::net::UdpSocket::bind(bind_addr.parse().unwrap())?;
+        let mut io = udp::UdpIo::new(mio::net::UdpSocket::bind(bind_addr.parse().unwrap())?)?;
 
         // The ring provider is deprecated because it lacks post-quantum key
         // exchange, but the alternative (aws-lc-rs) is a large C build.
@@ -198,13 +196,12 @@ impl Conn {
         let waker = Arc::new(mio::Waker::new(poll.registry(), WAKER)?);
 
         poll.registry()
-            .register(&mut socket, SOCKET, mio::Interest::READABLE)?;
+            .register(io.socket_mut(), SOCKET, mio::Interest::READABLE)?;
 
         Ok(Self {
             scratch: BytesMut::with_capacity(protocol::MAX_MESSAGE_SIZE),
-            recv_buf: vec![0; RECV_BUFFER_SIZE],
-            send_buf: Vec::with_capacity(MAX_QUIC_PACKET_SIZE as usize),
-            socket,
+            send_buf: Vec::new(),
+            io,
             poll,
             waker,
 
@@ -280,31 +277,31 @@ impl Conn {
 
             // Read incoming UDP packets and handle them.
             loop {
-                // TODO: use recv_mmsg for a small efficiency boost.
-                let (len, from) = match self.socket.recv_from(&mut self.recv_buf) {
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        break;
-                    }
-                    v => v?,
-                };
+                let datagrams = self.io.recv()?;
+                if datagrams.is_empty() {
+                    break;
+                }
 
-                let data = BytesMut::from(&self.recv_buf[..len]);
-                self.send_buf.clear();
-                match self
-                    .endpoint
-                    .handle(now, from, None, None, data, &mut self.send_buf)
-                {
-                    Some(DatagramEvent::ConnectionEvent(handle, event))
-                        if handle == self.handle =>
-                    {
-                        self.conn.handle_event(event);
+                for datagram in datagrams {
+                    self.send_buf.clear();
+                    match self.endpoint.handle(
+                        now,
+                        datagram.from,
+                        datagram.local_ip,
+                        datagram.ecn,
+                        datagram.data,
+                        &mut self.send_buf,
+                    ) {
+                        Some(DatagramEvent::ConnectionEvent(handle, event))
+                            if handle == self.handle =>
+                        {
+                            self.conn.handle_event(event);
+                        }
+                        Some(DatagramEvent::Response(transmit)) => {
+                            self.io.send(&transmit, &self.send_buf[..transmit.size]);
+                        }
+                        _ => (),
                     }
-                    Some(DatagramEvent::Response(transmit)) => {
-                        let _ = self
-                            .socket
-                            .send_to(&self.send_buf[..transmit.size], transmit.destination);
-                    }
-                    _ => (),
                 }
             }
 
@@ -350,21 +347,15 @@ impl Conn {
             // Write out UDP packets.
             loop {
                 self.send_buf.clear();
-                let Some(transmit) = self.conn.poll_transmit(now, 1, &mut self.send_buf) else {
+                let Some(transmit) = self.conn.poll_transmit(
+                    now,
+                    self.io.max_gso_segments(),
+                    &mut self.send_buf,
+                ) else {
                     break;
                 };
 
-                // TODO implement pacing with SO_TXTIME. (We can do
-                // sendmmsg at the same time).
-                match self
-                    .socket
-                    .send_to(&self.send_buf[..transmit.size], transmit.destination)
-                {
-                    Ok(_) => (),
-                    // Treat this as packet loss.
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
-                    Err(e) => return Err(e.into()),
-                }
+                self.io.send(&transmit, &self.send_buf[..transmit.size]);
             }
 
             if let Some(res) = self.process_events()? {

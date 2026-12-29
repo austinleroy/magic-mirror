@@ -4,12 +4,11 @@
 
 mod handlers;
 mod mdns;
-mod sendmmsg;
 pub mod stream;
+mod udp;
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time;
 
@@ -20,7 +19,6 @@ use bytes::{Buf, Bytes, BytesMut};
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use hashbrown::HashMap;
 use mm_protocol as protocol;
-use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, SockaddrStorage};
 use protocol::error::ErrorCode;
 use quinn_proto::{
     ConnectionHandle, DatagramEvent, Dir, Event, ReadError, ReadableError, SendDatagramError,
@@ -38,10 +36,6 @@ use crate::waking_sender::WakingOneshot;
 use crate::waking_sender::WakingSender;
 
 const MAX_QUIC_PACKET_SIZE: u16 = 1350;
-/// Large enough for any UDP datagram we might receive.
-const RECV_BUFFER_SIZE: usize = 65536;
-/// The most datagrams to batch into one transmit (sent with sendmmsg).
-const MAX_TRANSMIT_DATAGRAMS: usize = 16;
 
 const SOCKET: mio::Token = mio::Token(0);
 const WAKER: mio::Token = mio::Token(1);
@@ -50,12 +44,9 @@ pub struct Server {
     server_config: crate::config::ServerConfig,
     endpoint: quinn_proto::Endpoint,
     addr: SocketAddr,
-    socket: mio::net::UdpSocket,
+    io: udp::UdpIo,
     scratch: BytesMut,
-    recv_buf: Vec<u8>,
     send_buf: Vec<u8>,
-    cmsg_scratch: Vec<u8>,
-    outgoing_packets: VecDeque<Outgoing>,
 
     poll: mio::Poll,
     waker: Arc<mio::Waker>,
@@ -71,66 +62,6 @@ pub struct Server {
     shutting_down: bool,
 }
 
-#[derive(Eq, PartialEq, Hash, Clone, Copy)]
-enum LocalSocketInfo {
-    V4(libc::in_pktinfo, u16),
-    V6(libc::in6_pktinfo, u16),
-}
-
-impl LocalSocketInfo {
-    /// Returns the local address for a socket bound to a specific IP.
-    fn from_bound(addr: SocketAddr) -> Option<Self> {
-        match addr {
-            _ if addr.ip().is_unspecified() => None,
-            SocketAddr::V4(v4) => {
-                let ip = libc::in_addr {
-                    s_addr: u32::from(*v4.ip()).to_be(),
-                };
-                Some(Self::V4(
-                    libc::in_pktinfo {
-                        ipi_ifindex: 0,
-                        ipi_spec_dst: ip,
-                        ipi_addr: ip,
-                    },
-                    v4.port(),
-                ))
-            }
-            SocketAddr::V6(v6) => Some(Self::V6(
-                libc::in6_pktinfo {
-                    ipi6_addr: libc::in6_addr {
-                        s6_addr: v6.ip().octets(),
-                    },
-                    ipi6_ifindex: 0,
-                },
-                v6.port(),
-            )),
-        }
-    }
-}
-
-impl From<LocalSocketInfo> for SocketAddr {
-    fn from(info: LocalSocketInfo) -> SocketAddr {
-        match info {
-            LocalSocketInfo::V4(info, port) => SocketAddr::V4(std::net::SocketAddrV4::new(
-                u32::from_be(info.ipi_addr.s_addr).into(),
-                port,
-            )),
-            LocalSocketInfo::V6(info, port) => SocketAddr::V6(std::net::SocketAddrV6::new(
-                info.ipi6_addr.s6_addr.into(),
-                port,
-                0,
-                0,
-            )),
-        }
-    }
-}
-
-struct Outgoing {
-    buf: Bytes,
-    to: SocketAddr,
-    from: LocalSocketInfo,
-}
-
 pub struct StreamWorker {
     incoming_messages: Option<Sender<protocol::MessageType>>,
     outgoing_messages: Receiver<protocol::MessageType>,
@@ -139,7 +70,6 @@ pub struct StreamWorker {
 
 pub struct ClientConnection {
     remote_addr: SocketAddr,
-    local_socket_info: LocalSocketInfo,
     handle: ConnectionHandle,
     conn: quinn_proto::Connection,
     timer: mio_timerfd::TimerFd,
@@ -197,28 +127,10 @@ impl Server {
             None,
         );
 
-        // Storage for packets that would have blocked on sending.
-        let outgoing_packets = VecDeque::new();
-
         socket.set_nonblocking(true)?;
-        sendmmsg::set_so_txtime(&socket)?;
-        if local_socket_addr.ip().is_unspecified() {
-            nix::sys::socket::setsockopt(
-                &socket,
-                nix::sys::socket::sockopt::Ipv4PacketInfo,
-                &true,
-            )?;
-            if local_socket_addr.is_ipv6() {
-                nix::sys::socket::setsockopt(
-                    &socket,
-                    nix::sys::socket::sockopt::Ipv6RecvPacketInfo,
-                    &true,
-                )?;
-            }
-        }
-        let mut socket = mio::net::UdpSocket::from_std(socket);
+        let mut io = udp::UdpIo::new(mio::net::UdpSocket::from_std(socket))?;
         poll.registry()
-            .register(&mut socket, SOCKET, mio::Interest::READABLE)?;
+            .register(io.socket_mut(), SOCKET, mio::Interest::READABLE)?;
 
         let (close_send, close_recv) = crossbeam_channel::bounded(1);
         let close_send = WakingSender::new(waker.clone(), close_send);
@@ -245,12 +157,9 @@ impl Server {
             server_config,
             endpoint,
             addr: local_socket_addr,
-            socket,
+            io,
             scratch: BytesMut::with_capacity(protocol::MAX_MESSAGE_SIZE),
-            recv_buf: vec![0; RECV_BUFFER_SIZE],
-            send_buf: Vec::with_capacity(RECV_BUFFER_SIZE),
-            cmsg_scratch: vec![0; 256],
-            outgoing_packets,
+            send_buf: Vec::new(),
 
             poll,
             waker,
@@ -279,7 +188,7 @@ impl Server {
     pub fn run(&mut self) -> anyhow::Result<()> {
         let mut events = mio::Events::with_capacity(1024);
 
-        'poll: loop {
+        loop {
             let poll_res = trace_span!("poll").in_scope(|| {
                 self.poll
                     .poll(&mut events, Some(time::Duration::from_secs(1)))
@@ -312,7 +221,6 @@ impl Server {
                         .unwrap_or_default() as f64
                 );
 
-                tracy_client::plot!("outgoing packet queue", self.outgoing_packets.len() as f64);
             }
 
             // Check if we're supposed to shut down.
@@ -366,89 +274,19 @@ impl Server {
             }
 
             // Read incoming UDP packets and handle them.
-            'read: loop {
-                let (len, from, to) = match nix::sys::socket::recvmsg(
-                    self.socket.as_raw_fd(),
-                    &mut [std::io::IoSliceMut::new(&mut self.recv_buf)],
-                    Some(&mut self.cmsg_scratch),
-                    MsgFlags::empty(),
-                ) {
-                    Err(e) if e == nix::Error::EAGAIN || e == nix::Error::EWOULDBLOCK => {
-                        break 'read;
+            loop {
+                let datagrams = self.io.recv().context("receiving UDP packets")?;
+                if datagrams.is_empty() {
+                    break;
+                }
+
+                for datagram in datagrams {
+                    if let Err(e) = self.recv(now, datagram) {
+                        error!("recv failed: {:?}", e);
                     }
-                    v => v
-                        .map(|msg| {
-                            let from_addr = msg
-                                .address
-                                .and_then(|addr: SockaddrStorage| {
-                                    if let Some(in6) = addr.as_sockaddr_in6() {
-                                        Some(SocketAddr::V6(std::net::SocketAddrV6::new(
-                                            in6.ip(),
-                                            in6.port(),
-                                            0,
-                                            0,
-                                        )))
-                                    } else {
-                                        addr.as_sockaddr_in().map(|in4| {
-                                            SocketAddr::V4(std::net::SocketAddrV4::new(
-                                                in4.ip(),
-                                                in4.port(),
-                                            ))
-                                        })
-                                    }
-                                })
-                                .ok_or(anyhow!("could not retrieve address"))
-                                .context("getting peer address")?;
-
-                            // Packet info is only enabled for sockets bound to
-                            // an unspecified address.
-                            let mut local_addr = LocalSocketInfo::from_bound(self.addr);
-                            for cmsg in msg.cmsgs()? {
-                                match cmsg {
-                                    ControlMessageOwned::Ipv4PacketInfo(pktinfo) => {
-                                        local_addr =
-                                            Some(LocalSocketInfo::V4(pktinfo, self.addr.port()));
-                                    }
-                                    ControlMessageOwned::Ipv6PacketInfo(pktinfo) => {
-                                        local_addr =
-                                            Some(LocalSocketInfo::V6(pktinfo, self.addr.port()));
-                                    }
-                                    _ => {}
-                                }
-                            }
-
-                            Ok::<_, anyhow::Error>((msg.bytes, from_addr, local_addr))
-                        })
-                        .context("recvmsg error")??,
-                };
-
-                let pkt = BytesMut::from(&self.recv_buf[..len]);
-                if let Err(e) = self.recv(now, pkt, from, to) {
-                    error!("recv failed: {:?}", e);
                 }
             }
 
-            // Write out any queued packets.
-            while let Some(pkt) = self.outgoing_packets.pop_front() {
-                let cmsgs = match &pkt.from {
-                    LocalSocketInfo::V4(info, _) => vec![ControlMessage::Ipv4PacketInfo(info)],
-                    LocalSocketInfo::V6(info, _) => vec![ControlMessage::Ipv6PacketInfo(info)],
-                };
-
-                match nix::sys::socket::sendmsg(
-                    self.socket.as_raw_fd(),
-                    &[std::io::IoSlice::new(&pkt.buf)],
-                    &cmsgs,
-                    MsgFlags::empty(),
-                    Some::<&SockaddrStorage>(&pkt.to.into()),
-                ) {
-                    Err(e) if e == nix::Error::EAGAIN || e == nix::Error::EWOULDBLOCK => {
-                        self.outgoing_packets.push_front(pkt);
-                        continue 'poll;
-                    }
-                    v => v?,
-                };
-            }
 
             // Let workers know if any peers hung up, and let peers know if any
             // workers finished.
@@ -537,13 +375,8 @@ impl Server {
                 }
             }
 
-            // Generate outgoing QUIC packets.
-            let mut packet_map: HashMap<LocalSocketInfo, Vec<(std::ops::Range<usize>, SocketAddr)>> =
-                HashMap::new();
-            let mut send_buf = std::mem::take(&mut self.send_buf);
-            send_buf.clear();
-            let mut transmit_buf = Vec::new();
-
+            // Generate outgoing QUIC packets and send them. quinn-proto paces
+            // them, so everything it hands us goes out now.
             for client in self.clients.values_mut() {
                 let span = trace_span!("gather_send", conn = ?client.handle);
                 let _guard = span.enter();
@@ -555,78 +388,44 @@ impl Server {
                 client.process_events(&mut self.endpoint);
 
                 loop {
-                    transmit_buf.clear();
-                    let Some(transmit) =
-                        client
-                            .conn
-                            .poll_transmit(now, MAX_TRANSMIT_DATAGRAMS, &mut transmit_buf)
-                    else {
+                    self.send_buf.clear();
+                    let Some(transmit) = client.conn.poll_transmit(
+                        now,
+                        self.io.max_gso_segments(),
+                        &mut self.send_buf,
+                    ) else {
                         break;
                     };
 
-                    let start = send_buf.len();
-                    send_buf.extend_from_slice(&transmit_buf[..transmit.size]);
-                    let end = send_buf.len();
-
-                    let packets = packet_map.entry(client.local_socket_info).or_default();
-                    let segment_size = transmit.segment_size.unwrap_or(transmit.size);
-                    for off in (start..end).step_by(segment_size) {
-                        packets.push((off..(off + segment_size).min(end), transmit.destination));
-                    }
+                    self.io.send(&transmit, &self.send_buf[..transmit.size]);
                 }
 
                 // Sending may have generated endpoint events, too.
                 client.process_events(&mut self.endpoint);
                 client.update_timeout(now)?;
             }
-
-            // Send out the packets. Pacing is handled by quinn, so everything
-            // goes out now.
-            for (local_addr, packets) in packet_map {
-                let mut sendmmsg = sendmmsg::new();
-                for (range, to) in packets {
-                    sendmmsg = sendmmsg.sendmsg(&send_buf[range], to, now);
-                }
-
-                sendmmsg.finish(&self.socket, local_addr)?;
-            }
-
-            self.send_buf = send_buf;
         }
     }
 
     /// Handles an incoming datagram.
-    fn recv(
-        &mut self,
-        now: time::Instant,
-        pkt: BytesMut,
-        from: SocketAddr,
-        to: Option<LocalSocketInfo>,
-    ) -> anyhow::Result<()> {
-        let local_ip = to.map(|info| SocketAddr::from(info).ip());
+    fn recv(&mut self, now: time::Instant, datagram: udp::Datagram) -> anyhow::Result<()> {
+        let from = datagram.from;
         let mut buf = Vec::new();
-        let handle = match self
-            .endpoint
-            .handle(now, from, local_ip, None, pkt, &mut buf)
-        {
+        let handle = match self.endpoint.handle(
+            now,
+            from,
+            datagram.local_ip,
+            datagram.ecn,
+            datagram.data,
+            &mut buf,
+        ) {
             None => return Ok(()),
             Some(DatagramEvent::Response(transmit)) => {
                 // For example, a version negotiation packet or stateless reset.
-                let to = to.ok_or(anyhow!("no local address found"))?;
-                self.outgoing_packets.push_back(Outgoing {
-                    buf: Bytes::copy_from_slice(&buf[..transmit.size]),
-                    to: transmit.destination,
-                    from: to,
-                });
-
+                self.io.send(&transmit, &buf[..transmit.size]);
                 return Ok(());
             }
             Some(DatagramEvent::NewConnection(incoming)) => {
-                let Some(to) = to else {
-                    self.endpoint.ignore(incoming);
-                    bail!("no local address found");
-                };
-
                 let at_capacity = match self.server_config.max_connections {
                     Some(max) if self.clients.len() as u32 >= max.get() => {
                         warn!("rejecting connection: max_connections ({}) reached", max);
@@ -637,12 +436,7 @@ impl Server {
 
                 if self.shutting_down || at_capacity {
                     let transmit = self.endpoint.refuse(incoming, &mut buf);
-                    self.outgoing_packets.push_back(Outgoing {
-                        buf: Bytes::copy_from_slice(&buf[..transmit.size]),
-                        to: transmit.destination,
-                        from: to,
-                    });
-
+                    self.io.send(&transmit, &buf[..transmit.size]);
                     return Ok(());
                 }
 
@@ -650,11 +444,7 @@ impl Server {
                     Ok(v) => v,
                     Err(e) => {
                         if let Some(transmit) = e.response {
-                            self.outgoing_packets.push_back(Outgoing {
-                                buf: Bytes::copy_from_slice(&buf[..transmit.size]),
-                                to: transmit.destination,
-                                from: to,
-                            });
+                            self.io.send(&transmit, &buf[..transmit.size]);
                         }
 
                         bail!("failed to accept connection: {}", e.cause);
@@ -675,7 +465,6 @@ impl Server {
 
                 let c = ClientConnection {
                     remote_addr: from,
-                    local_socket_info: to,
                     handle,
                     conn,
                     timer,

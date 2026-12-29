@@ -26,8 +26,12 @@ Remaining opportunities to reduce build time, build dependencies, and install fo
 ### Follow-ups to the `quinn-proto` migration
 
 - **Test on real networks.** Check latency, datagram loss and FEC (`raptorq`), and throughput at high bitrates against the old `quiche` build. Congestion control is quinn's default (Cubic); BBR is available if it helps.
-- **Use GSO on the server.** `quinn-proto` can build segmented transmits; the server currently splits them and sends each segment with `sendmmsg`. Passing the segment size with `UDP_SEGMENT` would cut syscalls further.
-- **Client pacing.** quinn paces internally, so the client's `TODO` about `SO_TXTIME` is less important, but the client still sends one packet per syscall.
+- **Real-network checks for `quinn-udp`.** The server and client now send and receive through `quinn-udp` (GSO, GRO, pktinfo and ECN). It's tested on loopback, but not:
+  - on a network card that rejects GSO (quinn-udp should log "halting segmentation offload" and fall back);
+  - at bitrates where the server's socket buffer fills up. Packets that don't fit are dropped (quinn treats them as loss). The kernel caps the 4 MiB socket buffers the server and client ask for at `net.core.wmem_max`/`rmem_max`, so raising those may help;
+  - on macOS and Windows clients (Windows has a cross-compile check only).
+  - Some kernels don't report ECN bits for GRO-coalesced packets; quinn then treats ECN as unavailable, which is harmless.- **Fewer ACKs from the client.** Video datagrams are acknowledged every couple of packets, so the client sends thousands of tiny packets per second. Both sides use quinn, so QUIC's ACK-frequency extension (`TransportConfig::ack_frequency_config`) could reduce this. The tradeoff is slightly slower loss and congestion detection; datagrams are never resent anyway. Measure after `quinn-udp`.
+
 ### Finish removing FFmpeg from the client
 
 Linux clients now decode with Vulkan Video (`mm-client/src/video/vulkan_decode.rs`), and FFmpeg is an opt-in `ffmpeg` feature. What's left:
